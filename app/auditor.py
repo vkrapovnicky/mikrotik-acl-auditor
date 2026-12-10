@@ -201,8 +201,8 @@ class AuditService:
         if mode == "hybrid_llm" and llm is not None and llm.summary.strip():
             base = llm.summary.strip()
             note = (
-                " Детерминированный слой дополнительно зафиксировал "
-                f"{len(findings)} finding'ов."
+                " The deterministic layer additionally recorded "
+                f"{len(findings)} finding(s)."
                 if findings
                 else ""
             )
@@ -211,14 +211,13 @@ class AuditService:
         counts: Counter[str] = Counter(f.severity for f in findings)
         if not findings:
             return (
-                "Детерминированные проверки не выявили проблем: цепочки "
-                "завершены явными drop, управление ограничено, stateful-правила "
-                "на месте. Рекомендуется периодически повторять аудит после "
-                "изменений конфигурации."
+                "Deterministic checks found no issues: chains end with explicit "
+                "drop rules, management access is restricted and stateful rules "
+                "are in place. Re-run the audit periodically after "
+                "configuration changes."
             )
         parts: list[str] = [
-            "Статический анализ нашёл "
-            f"{len(findings)} finding'ов: "
+            f"Static analysis found {len(findings)} finding(s): "
             + ", ".join(
                 f"{counts[sev]} {sev}"
                 for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
@@ -232,10 +231,10 @@ class AuditService:
             if f.severity in ("CRITICAL", "HIGH")
         ][:3]
         if top:
-            parts.append("Самые тяжёлые: " + "; ".join(top) + ".")
+            parts.append("Top issues: " + "; ".join(top) + ".")
         parts.append(
-            "Ollama недоступна или отключена — выполнен только "
-            "детерминированный слой (analysis_mode=static_fallback)."
+            "Ollama is unavailable or disabled - only the deterministic layer "
+            "ran (analysis_mode=static_fallback)."
         )
         return " ".join(parts)
 

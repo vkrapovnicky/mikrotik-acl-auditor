@@ -34,13 +34,13 @@ MAX_CONFIG_CHARS: int = 20_000
 
 #: обязательный дисклеймер в каждом ответе аудита
 DISCLAIMER: str = (
-    "Отчёт сформирован автоматически: детерминированным набором правил "
-    "(app/rules.py) и, опционально, локальной LLM (Ollama). LLM-часть — "
-    "advisory: возможны ложные срабатывания и пропуски. Перед применением "
-    "на продакшн-оборудовании верифицируйте каждый finding и CLI-команду "
-    "исправлений сетевым инженером и протестируйте их в лабораторной среде. "
-    "Сервис работает в режиме Read-Only Advisory: он не подключается к "
-    "роутеру и никогда не изменяет его конфигурацию."
+    "This report is generated automatically by a deterministic rule set "
+    "(app/rules.py) and, optionally, by a local LLM (Ollama). The LLM part "
+    "is advisory only: false positives and missed issues are possible. Before "
+    "applying changes to production equipment, verify every finding and "
+    "remediation CLI command with a network engineer and test them in a lab "
+    "environment. The service runs in Read-Only Advisory mode: it does not "
+    "connect to the router and never modifies its configuration."
 )
 
 

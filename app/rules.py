@@ -291,9 +291,9 @@ def _check_default_deny(rules: list[FilterRule]) -> list[Finding]:
         if last.action == "drop" and not last.matchers():
             continue
         detail = (
-            "последнее правило цепочки — не catch-all drop"
+            "the last rule of the chain is not an unconditional drop"
             if has_unconditional_drop
-            else "в цепочке вовсе нет безусловного правила action=drop"
+            else "the chain contains no unconditional action=drop rule at all"
         )
         findings.append(
             Finding(
@@ -301,12 +301,11 @@ def _check_default_deny(rules: list[FilterRule]) -> list[Finding]:
                 rule_snippet=last.raw,
                 issue_title=f"Missing default-deny in chain '{chain}'",
                 description=(
-                    f"Нарушён принцип Default Deny в цепочке '{chain}': {detail}. "
-                    "RouterOS имеет неявный drop, но явная завершающая drop-команда — "
-                    "обязательный инженерный стандарт: она фиксирует намерение, "
-                    "удобна для аудита и исключает двусмысленность при расширении "
-                    "набора правил (например, при добавлении разрешающего правила "
-                    "после неё)."
+                    f"Default Deny principle is violated in the '{chain}' chain: "
+                    f"{detail}. RouterOS has an implicit drop, but an explicit final "
+                    "drop rule is a mandatory engineering standard: it documents "
+                    "intent, is easier to audit and removes ambiguity when the rule "
+                    "set grows (e.g. when an allow rule is added after it)."
                 ),
                 remediation_cli=(
                     f'/ip firewall filter add action=drop chain={chain} '
@@ -332,16 +331,17 @@ def _check_mgmt_ports(rules: list[FilterRule]) -> list[Finding]:
                     rule_snippet=rule.raw,
                     issue_title=f"{name} ({port}/tcp) reachable from any interface",
                     description=(
-                        f"Порт управления {name} ({port}/tcp) открыт в цепочке 'input' "
-                        "без ограничения in-interface-list (LAN/MGMT) или src-address-list. "
-                        "Плоскость управления роутера доступна из любой сети, включая WAN: "
-                        "классическая цель для brute-force, известных CVE (Winbox) и DDoS."
+                        f"Management port {name} ({port}/tcp) is open on the 'input' "
+                        "chain without an in-interface-list (LAN/MGMT) or "
+                        "src-address-list restriction. The router's control plane is "
+                        "reachable from any network, including the WAN: a classic "
+                        "target for brute-force, known CVEs (Winbox) and DDoS."
                     ),
                     remediation_cli=(
                         f'/ip firewall filter add action=accept chain=input protocol=tcp '
                         f'dst-port={port} in-interface-list=MGMT connection-state=new '
                         f'comment="Restrict {name} to MGMT"\n'
-                        f"# затем отключите избыточное правило: "
+                        f"# then disable the redundant rule: "
                         f"/ip firewall filter disable {rule.index}"
                     ),
                 )
@@ -366,15 +366,16 @@ def _check_dns_amplification(rules: list[FilterRule]) -> list[Finding]:
                 rule_snippet=rule.raw,
                 issue_title="DNS (53) accepted on the input chain",
                 description=(
-                    "Принятие dst-port=53 (tcp/udp) из любого источника открывает "
-                    "DNS-сервис роутера (или внутренний резолвер) для несанкционированных "
-                    "запросов: вектор DNS Amplification DDoS и загрязнения кэша. "
-                    "DNS снаружи следует разрешать только по явному src-address-list."
+                    "Accepting dst-port=53 (tcp/udp) from any source exposes the "
+                    "router's DNS service (or its upstream resolver) to "
+                    "unsolicited queries: a DNS Amplification DDoS vector and a "
+                    "cache-poisoning risk. Inbound DNS from the WAN should be "
+                    "allowed only from an explicit src-address-list."
                 ),
                 remediation_cli=(
                     '/ip firewall filter add action=drop chain=input dst-port=53 '
                     'protocol=tcp,udp comment="Drop unsolicited DNS from WAN"\n'
-                    "# либо разрешить только из списка: src-address-list=DNS_CLIENTS"
+                    "# or allow only from a list: src-address-list=DNS_CLIENTS"
                 ),
             )
         )
@@ -408,13 +409,13 @@ def _check_unconditional_accepts(rules: list[FilterRule]) -> list[Finding]:
                 rule_snippet=rule.raw,
                 issue_title="Unconditional accept rule",
                 description=(
-                    f"Правило #{rule.index} (chain '{rule.chain}') разрешает трафик без "
-                    "сужения по connection-state, src-address-list или in-interface-list. "
-                    "Такие правила не следуют принципу stateful-first и типично являются "
-                    "следствием «быстрых» полевых исправлений."
+                    f"Rule #{rule.index} (chain '{rule.chain}') accepts traffic "
+                    "without any restriction on connection-state, src-address-list "
+                    "or in-interface-list. Such rules break the stateful-first "
+                    "principle and are typically the result of quick field fixes."
                 ),
                 remediation_cli=(
-                    f"# сузьте правило #{rule.index} (chain '{rule.chain}'), например:\n"
+                    f"# narrow rule #{rule.index} (chain '{rule.chain}'), e.g.:\n"
                     "/ip firewall filter set <rule-id> "
                     "connection-state=established,related"
                 ),
@@ -445,13 +446,14 @@ def _check_shadowed_rules(rules: list[FilterRule]) -> list[Finding]:
                             rule_snippet=deny.raw,
                             issue_title="Shadowed deny rule",
                             description=(
-                                f"Правило drop #{deny.index} (chain '{chain}') полностью "
-                                f"затенено более широким accept #{accept.index}: весь "
-                                "трафик, который должно блокировать deny-правило, "
-                                "принимается выше. Запланированное ограничение не работает."
+                                f"Drop rule #{deny.index} (chain '{chain}') is fully "
+                                f"shadowed by the broader accept rule #{accept.index}: "
+                                "all traffic this deny rule is supposed to block is "
+                                "accepted earlier. The intended restriction never "
+                                "takes effect."
                             ),
                             remediation_cli=(
-                                "# переместите accept ниже deny либо сузьте accept:\n"
+                                "# move the accept below the deny, or narrow the accept:\n"
                                 f"/ip firewall filter move <accept-id> "
                                 f"position_of_deny_{deny.index}_minus_1"
                             ),
@@ -481,13 +483,14 @@ def run_static_audit(config_text: str) -> StaticAuditResult:
         findings.append(
             Finding(
                 severity="INFO",
-                rule_snippet="(в тексте не найдено правил /ip firewall filter)",
+                rule_snippet="(no /ip firewall filter rules found in the text)",
                 issue_title="No firewall filter rules found",
                 description=(
-                    "В предоставленном тексте нет секции /ip firewall filter (или она "
-                    "пуста). Аудитировать нечего: передайте полный экспорт роутера."
+                    "The provided text contains no /ip firewall filter section "
+                    "(or it is empty). There is nothing to audit: pass the full "
+                    "router export."
                 ),
-                remediation_cli="# экспорт правил: /ip firewall filter print detail",
+                remediation_cli="# export the rules: /ip firewall filter print detail",
             )
         )
     findings.extend(_check_default_deny(rules))
