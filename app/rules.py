@@ -1,0 +1,504 @@
+"""Детерминированный статический анализ правил RouterOS ``/ip firewall filter``.
+
+Модуль — «ground truth» слой гибридного аудита: парсит экспорт RouterOS
+(с учётом переносов строк через ``\\``) и находит базовые уязвимости
+без участия нейросети. Также задаёт «пол» уровня риска: LLM не вправе
+предложить уровень ниже найденного здесь (защита от Prompt Injection).
+
+Реализованные проверки:
+    1. Отсутствие default-deny: цепочка не заканчивается безусловным
+       ``action=drop``.
+    2. Порты управления (SSH 22, Telnet 23, Winbox 8291, API 8728/8729,
+       WebFig 80/443) достижимы из любого интерфейса — без
+       ``in-interface-list=LAN/MGMT`` или ``src-address-list``.
+    3. Открытый DNS ``dst-port=53`` в цепочке ``input`` (риск
+       DNS Amplification).
+    4. Безусловные ``action=accept`` без ``connection-state``,
+       ``src-address-list`` или ``in-interface-list``.
+    5. Shadowed rules: широкое accept-правило стоит выше узкого
+       deny-правила, и последний не срабатывает.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import re
+from dataclasses import dataclass
+
+from .schemas import Finding, FindingSeverity, RiskLevel, RISK_RANK
+
+#: Порты управления: порт -> (название, severity при открытии наружу)
+MGMT_PORTS: dict[int, tuple[str, FindingSeverity]] = {
+    22: ("SSH", "HIGH"),
+    23: ("Telnet", "HIGH"),
+    80: ("WebFig HTTP", "MEDIUM"),
+    443: ("WebFig HTTPS", "MEDIUM"),
+    8291: ("Winbox", "HIGH"),
+    8728: ("RouterOS API (unencrypted)", "HIGH"),
+    8729: ("RouterOS API-SSL", "HIGH"),
+}
+
+#: значения in-interface-list, считающиеся «внутренними» для управления
+TRUSTED_MGMT_INTERFACE_LISTS: frozenset[str] = frozenset({"LAN", "MGMT", "TRUSTED"})
+
+#: значения in-interface-list, считающиеся «внешними»
+EXTERNAL_INTERFACE_LISTS: frozenset[str] = frozenset({"WAN", "ALL", "DEFWAN"})
+
+#: параметры, не сужающие матч правила
+NON_MATCHER_PARAMS: frozenset[str] = frozenset(
+    {"action", "chain", "comment", "disabled", "log", "log-prefix"}
+)
+
+_TOKEN_RE = re.compile(r'\S+"[^"]*"|"[^"]*"|\S+')
+
+
+@dataclass
+class FilterRule:
+    """Одно распарсенное правило ``/ip firewall filter``."""
+
+    chain: str
+    action: str | None
+    params: dict[str, str]
+    raw: str
+    index: int = 0
+
+    def param(self, name: str) -> str | None:
+        """Значение параметра правила (например, ``dst_port``) или None."""
+        return self.params.get(name)
+
+    def matchers(self) -> set[str]:
+        """Названия параметров, сужающих матч правила."""
+        return {key for key in self.params if key not in NON_MATCHER_PARAMS}
+
+
+def _logical_lines(text: str) -> list[str]:
+    """Склеить физические строки экспорта, учитывая переносы через ``\\``."""
+    logical: list[str] = []
+    pending = ""
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            if pending:
+                logical.append(pending)
+                pending = ""
+            continue
+        if pending:
+            if stripped.startswith("\\"):
+                stripped = stripped[1:]
+            pending = f"{pending} {stripped.strip()}"
+            if pending.endswith("\\"):
+                pending = pending[:-1].strip()
+            else:
+                logical.append(pending)
+                pending = ""
+        else:
+            if stripped.endswith("\\"):
+                pending = stripped[:-1].strip()
+            else:
+                logical.append(stripped)
+    if pending:
+        logical.append(pending)
+    return logical
+
+
+def _tokenize(line: str) -> list[str]:
+    """Разбить строку на токены, сохраняя значения в двойных кавычках."""
+    return _TOKEN_RE.findall(line)
+
+
+def _unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1]
+    return value
+
+
+def _parse_params(tokens: list[str]) -> dict[str, str]:
+    """Разобрать токены ``key=value`` правила в словарь."""
+    params: dict[str, str] = {}
+    last_key: str | None = None
+    for token in tokens:
+        if "=" in token:
+            key, _, value = token.partition("=")
+            key = key.strip()
+            if key:
+                params[key] = _unquote(value)
+                last_key = key
+        elif last_key is not None:
+            params[last_key] = _unquote(token)
+    return params
+
+
+def _is_filter_section(line: str) -> bool:
+    normalized = " ".join(line.strip().split()).lower()
+    return normalized == "/ip firewall filter"
+
+
+def parse_filter_rules(config_text: str) -> list[FilterRule]:
+    """Извлечь все правила ``/ip firewall filter`` из текста экспорта."""
+    rules: list[FilterRule] = []
+    in_filter_section = False
+    for line in _logical_lines(config_text):
+        if line.startswith("#"):
+            continue
+        if line.startswith("/"):
+            in_filter_section = _is_filter_section(line)
+            continue
+        tokens = _tokenize(line)
+        if not tokens:
+            continue
+        command = tokens[0].lower()
+        if command in ("add", "set"):
+            params = _parse_params(tokens[1:])
+        elif in_filter_section:
+            params = _parse_params(tokens)
+        else:
+            continue
+        if "chain" not in params:
+            continue
+        if not in_filter_section and not params.get("action"):
+            continue
+        rules.append(
+            FilterRule(
+                chain=params["chain"],
+                action=params.get("action"),
+                params=params,
+                raw=line,
+            )
+        )
+    counters: dict[str, int] = {}
+    for rule in rules:
+        counters[rule.chain] = counters.get(rule.chain, 0) + 1
+        rule.index = counters[rule.chain]
+    return rules
+
+
+def _port_spec_to_ranges(spec: str) -> list[tuple[int, int]]:
+    """``"80"`` / ``"80-90"`` / ``"22,8728"`` -> список числовых диапазонов."""
+    ranges: list[tuple[int, int]] = []
+    for part in spec.split(","):
+        numbers = [int(n) for n in re.findall(r"\d+", part)]
+        if numbers:
+            ranges.append((min(numbers), max(numbers)))
+    return ranges
+
+
+def _port_spec_contains(broader: str | None, narrower: str) -> bool:
+    """Покрывает ли портовый диапазон ``broader`` диапазон ``narrower``."""
+    if broader is None:
+        return True
+    broad = _port_spec_to_ranges(broader)
+    for start, end in _port_spec_to_ranges(narrower):
+        if not any(s <= start and end <= e for s, e in broad):
+            return False
+    return True
+
+
+def _all_private(spec: str | None) -> bool:
+    """Все ли адреса в ``src-address`` — приватные (внутренний LAN)."""
+    if not spec:
+        return False
+    ok = False
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            network = ipaddress.ip_network(part, strict=False)
+        except ValueError:
+            return False
+        if not network.is_private:
+            return False
+        ok = True
+    return ok
+
+
+def _is_restricted(rule: FilterRule) -> bool:
+    """Ограничено ли accept-правило списком интерфейсов/адресов или LAN-источником."""
+    if rule.param("src-address-list"):
+        return True
+    in_list = rule.param("in-interface-list")
+    if in_list:
+        names = {n.strip().upper() for n in in_list.split(",") if n.strip()}
+        if names & TRUSTED_MGMT_INTERFACE_LISTS:
+            return True
+        if names and not (names & EXTERNAL_INTERFACE_LISTS):
+            return True  # непустой «внутренний» список (например, MGMT_VLAN)
+    if _all_private(rule.param("src-address")):
+        return True
+    return False
+
+
+def _exposed_mgmt_ports(
+    rule: FilterRule,
+) -> list[tuple[int, str, FindingSeverity]]:
+    """Порты управления, которые правило открывает наружу."""
+    spec = rule.param("dst-port")
+    if not spec:
+        return []
+    if (rule.param("protocol") or "").lower() == "udp":
+        return []
+    found: list[tuple[int, str, FindingSeverity]] = []
+    seen: set[int] = set()
+    for start, end in _port_spec_to_ranges(spec):
+        for port in range(max(start, 1), min(end, 65535) + 1):
+            if port in MGMT_PORTS and port not in seen:
+                seen.add(port)
+                name, severity = MGMT_PORTS[port]
+                found.append((port, name, severity))
+    return found
+
+
+def _covers(broader: FilterRule, narrower: FilterRule) -> bool:
+    """Полностью ли матч ``broader`` покрывает матч ``narrower``."""
+    if broader.chain != narrower.chain:
+        return False
+    dimensions = (
+        "protocol", "src-address", "dst-address", "src-port", "dst-port",
+        "in-interface", "out-interface", "in-interface-list", "out-interface-list",
+        "src-address-list", "dst-address-list", "connection-state",
+    )
+    for dim in dimensions:
+        broad_value = broader.param(dim)
+        narrow_value = narrower.param(dim)
+        if broad_value is None:
+            continue  # wildcard покрывает всё
+        if narrow_value is None:
+            return False  # narrow матчит больше, чем broad
+        if dim in ("src-port", "dst-port"):
+            if not _port_spec_contains(broad_value, narrow_value):
+                return False
+        elif broad_value.strip().upper() != narrow_value.strip().upper():
+            return False
+    return True
+
+
+
+# --- отдельные проверки -------------------------------------------------------------
+
+
+def _check_default_deny(rules: list[FilterRule]) -> list[Finding]:
+    """Проверка 1: конец цепочек input/forward должен быть безусловным drop."""
+    findings: list[Finding] = []
+    for chain in ("input", "forward"):
+        chain_rules = [r for r in rules if r.chain == chain]
+        if not chain_rules:
+            continue
+        last = chain_rules[-1]
+        has_unconditional_drop = any(
+            r.action == "drop" and not r.matchers() for r in chain_rules
+        )
+        if last.action == "drop" and not last.matchers():
+            continue
+        detail = (
+            "последнее правило цепочки — не catch-all drop"
+            if has_unconditional_drop
+            else "в цепочке вовсе нет безусловного правила action=drop"
+        )
+        findings.append(
+            Finding(
+                severity="HIGH",
+                rule_snippet=last.raw,
+                issue_title=f"Missing default-deny in chain '{chain}'",
+                description=(
+                    f"Нарушён принцип Default Deny в цепочке '{chain}': {detail}. "
+                    "RouterOS имеет неявный drop, но явная завершающая drop-команда — "
+                    "обязательный инженерный стандарт: она фиксирует намерение, "
+                    "удобна для аудита и исключает двусмысленность при расширении "
+                    "набора правил (например, при добавлении разрешающего правила "
+                    "после неё)."
+                ),
+                remediation_cli=(
+                    f'/ip firewall filter add action=drop chain={chain} '
+                    f'comment="Default deny {chain}"'
+                ),
+            )
+        )
+    return findings
+
+
+def _check_mgmt_ports(rules: list[FilterRule]) -> list[Finding]:
+    """Проверка 2: порты управления, достижимые из любого интерфейса."""
+    findings: list[Finding] = []
+    for rule in rules:
+        if rule.chain != "input" or rule.action != "accept":
+            continue
+        if _is_restricted(rule):
+            continue
+        for port, name, severity in _exposed_mgmt_ports(rule):
+            findings.append(
+                Finding(
+                    severity=severity,
+                    rule_snippet=rule.raw,
+                    issue_title=f"{name} ({port}/tcp) reachable from any interface",
+                    description=(
+                        f"Порт управления {name} ({port}/tcp) открыт в цепочке 'input' "
+                        "без ограничения in-interface-list (LAN/MGMT) или src-address-list. "
+                        "Плоскость управления роутера доступна из любой сети, включая WAN: "
+                        "классическая цель для brute-force, известных CVE (Winbox) и DDoS."
+                    ),
+                    remediation_cli=(
+                        f'/ip firewall filter add action=accept chain=input protocol=tcp '
+                        f'dst-port={port} in-interface-list=MGMT connection-state=new '
+                        f'comment="Restrict {name} to MGMT"\n'
+                        f"# затем отключите избыточное правило: "
+                        f"/ip firewall filter disable {rule.index}"
+                    ),
+                )
+            )
+    return findings
+
+
+def _check_dns_amplification(rules: list[FilterRule]) -> list[Finding]:
+    """Проверка 3: открытый DNS (53) в цепочке input — риск амплификации."""
+    findings: list[Finding] = []
+    for rule in rules:
+        if rule.chain != "input" or rule.action != "accept":
+            continue
+        if _is_restricted(rule):
+            continue
+        spec = rule.param("dst-port")
+        if not spec or not _port_spec_contains(spec, "53"):
+            continue
+        findings.append(
+            Finding(
+                severity="MEDIUM",
+                rule_snippet=rule.raw,
+                issue_title="DNS (53) accepted on the input chain",
+                description=(
+                    "Принятие dst-port=53 (tcp/udp) из любого источника открывает "
+                    "DNS-сервис роутера (или внутренний резолвер) для несанкционированных "
+                    "запросов: вектор DNS Amplification DDoS и загрязнения кэша. "
+                    "DNS снаружи следует разрешать только по явному src-address-list."
+                ),
+                remediation_cli=(
+                    '/ip firewall filter add action=drop chain=input dst-port=53 '
+                    'protocol=tcp,udp comment="Drop unsolicited DNS from WAN"\n'
+                    "# либо разрешить только из списка: src-address-list=DNS_CLIENTS"
+                ),
+            )
+        )
+    return findings
+
+
+
+_UNCONDITIONAL_ACCEPT_SEVERITY: dict[str, FindingSeverity] = {
+    "forward": "CRITICAL",
+    "input": "HIGH",
+    "output": "LOW",
+}
+
+
+def _check_unconditional_accepts(rules: list[FilterRule]) -> list[Finding]:
+    """Проверка 4: accept без connection-state / src-address-list / in-interface-list."""
+    findings: list[Finding] = []
+    for rule in rules:
+        if rule.action != "accept":
+            continue
+        if (
+            rule.param("connection-state")
+            or rule.param("src-address-list")
+            or rule.param("in-interface-list")
+        ):
+            continue
+        severity = _UNCONDITIONAL_ACCEPT_SEVERITY.get(rule.chain, "MEDIUM")
+        findings.append(
+            Finding(
+                severity=severity,
+                rule_snippet=rule.raw,
+                issue_title="Unconditional accept rule",
+                description=(
+                    f"Правило #{rule.index} (chain '{rule.chain}') разрешает трафик без "
+                    "сужения по connection-state, src-address-list или in-interface-list. "
+                    "Такие правила не следуют принципу stateful-first и типично являются "
+                    "следствием «быстрых» полевых исправлений."
+                ),
+                remediation_cli=(
+                    f"# сузьте правило #{rule.index} (chain '{rule.chain}'), например:\n"
+                    "/ip firewall filter set <rule-id> "
+                    "connection-state=established,related"
+                ),
+            )
+        )
+    return findings
+
+
+def _check_shadowed_rules(rules: list[FilterRule]) -> list[Finding]:
+    """Проверка 5: широкое accept сверху делает узкий deny мёртвым."""
+    findings: list[Finding] = []
+    chains: dict[str, list[FilterRule]] = {}
+    for rule in rules:
+        chains.setdefault(rule.chain, []).append(rule)
+    for chain, chain_rules in chains.items():
+        for deny in chain_rules:
+            if deny.action not in ("drop", "reject"):
+                continue
+            for accept in chain_rules:
+                if accept.index >= deny.index:
+                    continue
+                if accept.action != "accept":
+                    continue
+                if _covers(accept, deny):
+                    findings.append(
+                        Finding(
+                            severity="MEDIUM",
+                            rule_snippet=deny.raw,
+                            issue_title="Shadowed deny rule",
+                            description=(
+                                f"Правило drop #{deny.index} (chain '{chain}') полностью "
+                                f"затенено более широким accept #{accept.index}: весь "
+                                "трафик, который должно блокировать deny-правило, "
+                                "принимается выше. Запланированное ограничение не работает."
+                            ),
+                            remediation_cli=(
+                                "# переместите accept ниже deny либо сузьте accept:\n"
+                                f"/ip firewall filter move <accept-id> "
+                                f"position_of_deny_{deny.index}_minus_1"
+                            ),
+                        )
+                    )
+                    break  # одной причины на deny-правило достаточно
+    return findings
+
+
+# --- точка входа детерминированного аудита -------------------------------------------
+
+
+@dataclass(frozen=True)
+class StaticAuditResult:
+    """Результат детерминированного аудита."""
+
+    findings: list[Finding]
+    risk: RiskLevel
+    rule_count: int
+
+
+def run_static_audit(config_text: str) -> StaticAuditResult:
+    """Запустить все детерминированные проверки и вычислить общий уровень риска."""
+    rules = parse_filter_rules(config_text)
+    findings: list[Finding] = []
+    if not rules:
+        findings.append(
+            Finding(
+                severity="INFO",
+                rule_snippet="(в тексте не найдено правил /ip firewall filter)",
+                issue_title="No firewall filter rules found",
+                description=(
+                    "В предоставленном тексте нет секции /ip firewall filter (или она "
+                    "пуста). Аудитировать нечего: передайте полный экспорт роутера."
+                ),
+                remediation_cli="# экспорт правил: /ip firewall filter print detail",
+            )
+        )
+    findings.extend(_check_default_deny(rules))
+    findings.extend(_check_mgmt_ports(rules))
+    findings.extend(_check_dns_amplification(rules))
+    findings.extend(_check_unconditional_accepts(rules))
+    findings.extend(_check_shadowed_rules(rules))
+    findings.sort(key=lambda f: -RISK_RANK[f.severity])
+    risk: RiskLevel = "LOW"
+    for finding in findings:
+        if RISK_RANK[finding.severity] > RISK_RANK[risk]:
+            risk = finding.severity  # type: ignore[assignment]
+    return StaticAuditResult(findings=findings, risk=risk, rule_count=len(rules))
+

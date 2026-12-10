@@ -1,0 +1,154 @@
+"""Pydantic-схемы сервиса аудита MikroTik ACL.
+
+Содержит:
+    * модели HTTP API (запрос/ответ аудита, health/ready);
+    * строгие модели валидации JSON, который генерирует LLM
+      (``LLMAuditResult``); невалидный ответ трактуется как сбой LLM-слоя,
+      а не как сбой сервиса (fallback в статический режим);
+    * общие константы: шкала риска и обязательный дисклеймер.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+# --- шкала риска и общие константы -------------------------------------------------
+
+RiskLevel = Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+FindingSeverity = Literal["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+AnalysisMode = Literal["hybrid_llm", "static_fallback"]
+
+#: числовые веса уровней риска (для сравнения и «пола» риска)
+RISK_RANK: dict[str, int] = {
+    "INFO": 0,
+    "LOW": 1,
+    "MEDIUM": 2,
+    "HIGH": 3,
+    "CRITICAL": 4,
+}
+
+#: максимальная длина конфигурации (защита от перегруза/долгого инференса)
+MAX_CONFIG_CHARS: int = 20_000
+
+#: обязательный дисклеймер в каждом ответе аудита
+DISCLAIMER: str = (
+    "Отчёт сформирован автоматически: детерминированным набором правил "
+    "(app/rules.py) и, опционально, локальной LLM (Ollama). LLM-часть — "
+    "advisory: возможны ложные срабатывания и пропуски. Перед применением "
+    "на продакшн-оборудовании верифицируйте каждый finding и CLI-команду "
+    "исправлений сетевым инженером и протестируйте их в лабораторной среде. "
+    "Сервис работает в режиме Read-Only Advisory: он не подключается к "
+    "роутеру и никогда не изменяет его конфигурацию."
+)
+
+
+def highest_risk(*risks: RiskLevel) -> RiskLevel:
+    """Вернуть максимальный из переданных уровней риска (без аргументов — LOW)."""
+    best: RiskLevel = "LOW"
+    for risk in risks:
+        if RISK_RANK[risk] > RISK_RANK[best]:
+            best = risk
+    return best
+
+
+# --- HTTP API ----------------------------------------------------------------------
+
+
+class HealthResponse(BaseModel):
+    """Ответ liveness-проверки."""
+
+    status: Literal["ok"] = "ok"
+
+
+class AuditRequest(BaseModel):
+    """Тело запроса ``POST /audit``."""
+
+    config_text: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_CONFIG_CHARS,
+        description=(
+            "Экспорт RouterOS (полный конфиг или секция /ip firewall filter), "
+            "включая переносы строк через обратный слэш."
+        ),
+    )
+    use_llm: bool = Field(
+        default=True,
+        description="Если false — выполняется только детерминированный слой.",
+    )
+
+    @field_validator("config_text")
+    @classmethod
+    def _config_must_not_be_blank(cls, value: str) -> str:
+        """Запрет пустых и чисто пробельных строк."""
+        if not value.strip():
+            raise ValueError("config_text не должен быть пустым или состоять из пробелов")
+        return value
+
+
+class Finding(BaseModel):
+    """Один найденный в конфигурации дефект."""
+
+    severity: FindingSeverity
+    rule_snippet: str = Field(
+        description="Фрагмент проблемного правила (или плейсхолдер, если правила нет)"
+    )
+    issue_title: str = Field(description="Краткий заголовок проблемы")
+    description: str = Field(description="Почему это проблема, в терминах ИБ")
+    remediation_cli: str = Field(
+        description="CLI-команда(ы) RouterOS для устранения (advisory)"
+    )
+
+
+# --- строгая валидация JSON от LLM --------------------------------------------------
+
+
+class LLMAuditFinding(BaseModel):
+    """Finding в ответе LLM (строго валидируется)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    severity: FindingSeverity
+    rule_snippet: str = Field(min_length=1)
+    issue_title: str = Field(min_length=3)
+    description: str = Field(min_length=5)
+    remediation_cli: str = ""
+
+
+class LLMAuditResult(BaseModel):
+    """Полный ответ LLM на аудит (строго валидируется)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    overall_risk: RiskLevel
+    findings: list[LLMAuditFinding] = Field(default_factory=list, max_length=25)
+    summary: str = ""
+
+
+class AuditResponse(BaseModel):
+    """Ответ ``POST /audit``."""
+
+    overall_risk: RiskLevel
+    analysis_mode: AnalysisMode
+    findings: list[Finding]
+    summary: str
+    disclaimer: str
+
+
+class OllamaStatus(BaseModel):
+    """Состояние Ollama на момент readiness-проверки."""
+
+    available: bool
+    base_url: str
+    model: str
+    detail: str | None = None
+
+
+class ReadinessResponse(BaseModel):
+    """Ответ readiness-проверки."""
+
+    ready: bool
+    mode: Literal["llm_ready", "static_fallback"]
+    ollama: OllamaStatus

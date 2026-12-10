@@ -1,0 +1,24 @@
+# Виртуальное окружение и кэши — зависимости ставятся заново в образе
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Служебное и локальное
+.git/
+.gitignore
+.env
+*.log
+*.bak
+*.tmp
+.DS_Store
+
+# Тесты и документация не нужны в рантайм-образе
+tests/
+*.md
