@@ -1,60 +1,261 @@
 # MikroTik ACL Auditor
 
-Веб-сервис автоматизированного ИБ-аудита правил файрвола MikroTik RouterOS
-(`/ip firewall filter`) с использованием **локальной LLM (Ollama)** и
-**детерминированных проверок**. Работает на обычном CPU, без GPU и интернета
-(кроме самого экспорта конфигурации, который передаёт пользователь).
+Веб-сервис аудита правил файрвола на предмет ИБ. Две независимые
+возможности:
+
+1. **Гибридный аудит MikroTik RouterOS** (`/ip firewall filter`) —
+   13 детерминированных проверок + ML-слой (Isolation Forest) +
+   опциональная **локальная LLM (Ollama)**: отчёт о находках с severity
+   и CLI-командами исправления, защита от Prompt Injection;
+2. **Хранилище мультидиалектных конфигураций файрвола** (MikroTik
+   RouterOS, OPNsense/FreeBSD `pf`, iptables-save, firewalld) в
+   PostgreSQL: каждое правило разбирается в диалектно-независимое AST и
+   хранится для структурных SQL-запросов.
+
+Работает на обычном CPU, без GPU и интернета (кроме самого экспорта
+конфигурации, который передаёт пользователь). Режим работы —
+Read-Only Advisory: сервис не подключается к роутеру и не меняет
+конфигурацию.
 
 Курсовая работа, магистратура ВШЭ, направление «Системы искусственного
 интеллекта».
 
 ---
 
+## Что может этот сервис
+
+**Аудит (`POST /audit`)** — одним запросом: на входе экспорт RouterOS,
+на выходе отчёт:
+
+* 13 детерминированных проверок `/ip firewall filter` (default deny,
+  порты управления, безусловные accept, shadowed и недостижимые
+  правила, дубликаты, смерживаемые правила, широкие права, спуфинг,
+  миграция, производительность) — воспроизводимый «пол» риска, не
+  зависящий от LLM;
+* ML-слой: Isolation Forest (scikit-learn) — структурные выбросы,
+  аномалии политики и аномалии счётчиков трафика (поле `counters`);
+* опциональная локальная LLM (Ollama): инженерные формулировки,
+  контекстные рекомендации, CLI-команды. LLM advisory: риск она может
+  только *повысить*, но не понизить (монотонность — защита от Prompt
+  Injection);
+* ответ: `overall_risk` (CRITICAL…LOW), findings (severity, фрагмент
+  правила, описание, remediation CLI), summary для инженера ИБ и
+  обязательный дисклеймер. При недоступности Ollama —
+  `analysis_mode="static_fallback"`: полноценный отчёт детерминированного
+  слоя, а не HTTP-ошибка.
+
+**Хранилище (`POST /rules/import`, `GET /rules*`)** — конфигурации как
+данные:
+
+* импорт четырёх диалектов (автоопределение или явный `dialect`):
+  MikroTik RouterOS, `pf` (OPNsense/FreeBSD packet filter),
+  iptables-save, firewalld;
+* каждое правило → единое AST (`app/ast.py`): chain, action, match
+  (source/destination: адреса, порты, интерфейсы, протоколы, states),
+  modifiers, comment — независимо от исходного синтаксиса;
+* двойное хранение в PostgreSQL: дерево целиком в JSONB (`rules.ast`) +
+  нормализованные строки (`ast_nodes`) — «все правила с dst-port 22» и
+  «все drop в forward» становятся обычным SQL;
+* CRUD по конфигурациям: список, фильтры по chain/action/dialect, полное
+  AST правила, каскадное удаление.
+
+**Операционность:**
+
+* `GET /health` (liveness) и `GET /ready` (состояние статического
+  движка, Ollama, PostgreSQL);
+* грациозная деградация: нет Ollama → `static_fallback`; нет
+  PostgreSQL → `/rules/*` 503, `/audit` продолжает работать;
+* Read-Only Advisory: SSH/API-клиента к роутеру нет — только
+  диагностика и команды, которые инженер применяет сам.
+
 ## Архитектура (гибридный подход)
 
+Две независимые конвейера делят одно FastAPI-приложение и не зависят
+друг от друга: `/audit` — одноразовый аудит, `/rules/*` — хранилище
+распарсенных конфигураций.
+
+### Конвейер аудита
+
 ```
-                POST /audit {config_text, use_llm}
-                                |
-                                v
+POST /audit {config_text, use_llm, counters}
+        |
+        v
 +----------------------------------------------------------------+
 |                       FastAPI (main.py)                        |
-|   /health  /ready  /audit   (lifespan, httpx, logging, 500)   |
+| /health /ready /audit /rules* (lifespan, httpx, logging, 500)  |
 +----------------------------------------------------------------+
-                                |
-                                v
+        |
+        v
 +----------------------------------------------------------------+
 |                    AuditService (auditor.py)                   |
-|  оркестратор: merge findings, «пол» риска, summary, режимы    |
+| оркестратор: merge findings, дедуп, «пол» риска, summary      |
 +----------------------------------------------------------------+
-            |                               |
-            v                               v
-+---------------------------+   +------------------------------+
-|  rules.py (детермин.)     |   |  llm_client.py (Ollama)      |
-|  5 проверок, парсер \     |   |  System Prompt + 1 few-shot  |
-|  ground truth, «пол»      |   |  format:"json", timeout=60s  |
-|  риска (анти-инъекция)    |   |  строгая Pydantic-валидация  |
-+---------------------------+   +------------------------------+
-            |                               |
-            +-------------+-----------------+
-                          v
-             AuditResponse (schemas.py)
-   overall_risk / analysis_mode / findings / summary / disclaimer
+        |               |                     |
+        v               v                     v
++---------------+ +----------------+ +------------------------+
+| rules.py (13  | | ml_checks.py + | | llm_client.py          |
+| static checks,| | isoforest.py   | | Ollama: few-shot,      |
+| parser, ground| | Isolation      | | format=json,           |
+| truth, «пол»  | | Forest (LOW)   | | Pydantic validation,   |
+| риска)        | | advisory       | | anti-injection         |
++---------------+ +----------------+ +------------------------+
+        |                  |                     |
+        +------------------+---------------------+
+                           v
+              AuditResponse (schemas.py)
+  overall_risk / analysis_mode / findings / summary / disclaimer
+```
+
+### Конвейер хранилища
+
+```
+POST /rules/import {config_text, dialect?, name?, device?, source?}
+        |
+        v
++----------------------------------------------------------------+
+|         parsers/ — реестр диалектов, автоопределение          |
+|  mikrotik  |  packet-filter (pf)  |  iptables  |  firewalld   |
++----------------------------------------------------------------+
+        |
+        v
++----------------------------------------------------------------+
+|          ast.py — диалектно-независимое AST (RuleAST)         |
++----------------------------------------------------------------+
+        |
+        v
++----------------------------------------------------------------+
+| PostgreSQL (db.py / models.py / store.py) — одна транзакция:  |
+| configurations -> rules (JSONB ast) -> ast_nodes (нормализов.)|
++----------------------------------------------------------------+
+        |
+        v
+GET /rules, /rules/configurations, /rules/{id}, DELETE ...
 ```
 
 Ключевые принципы:
 
-1. **Детерминированный слой — источник истины.** Пять проверок
-   (default-deny, порты управления, DNS 53 в input, безусловные accept,
-   shadowed rules) выполняются всегда и без участия LLM.
-2. **LLM — advisory-слой.** Даёт инженерные формулировки, контекстные
+1. **Детерминированный слой — источник истины.** Тринадцать статических
+   проверок (default-deny, порты управления, DNS 53 в input, безусловные
+   accept, shadowed rules в обе стороны, отсутствие явного src, дубликаты,
+   смерживаемые правила, широкие права, спуфинг, миграция, производительность)
+   выполняются всегда и без участия LLM.
+2. **ML-слой — advisory-аномалии.** Isolation Forest (`app/isoforest.py`)
+   ищет устаревшие/аномальные правила и аномалии счётчиков (LOW severity);
+   не поднимает детерминированный «пол» риска.
+3. **LLM — advisory-слой.** Даёт инженерные формулировки, контекстные
    рекомендации и CLI-команды; её ответ строго валидируется Pydantic.
-3. **Защита от Prompt Injection.** Конфиг изолирован тегами
+4. **Защита от Prompt Injection.** Конфиг изолирован тегами
    `<routeros_config>`, в system prompt явно запрещено выполнять инструкции
    из конфига, а итоговый `overall_risk` **не может быть ниже** уровня,
    найденного статическим анализатором.
-4. **Read-Only Advisory (Human-in-the-loop).** Сервис не подключается к
+5. **Read-Only Advisory (Human-in-the-loop).** Сервис не подключается к
    роутеру по SSH/API и не меняет конфигурацию — только диагностика и
    команды для исправления, которые применяет инженер.
+6. **Диалектно-независимое AST — общая модель данных.** Все четыре
+   диалекта (RouterOS, `pf`, iptables, firewalld) отображаются на
+   единую онтологию узлов (`app/ast.py`); на ней строятся хранилище
+   (`/rules/*`), структурные SQL-запросы и любая будущая
+   кросс-диалектная аналитика, а не исходный синтаксис.
+
+## Как работает сервис
+
+### Запуск (lifespan, `main.py`)
+
+1. `load_dotenv(.env, override=False)` — явно заданные переменные
+   окружения имеют приоритет над `.env`;
+2. настройка логирования (`LOG_LEVEL`, по умолчанию INFO);
+3. Ollama-клиент (`OLLAMA_URL`, `OLLAMA_MODEL`, `OLLAMA_TIMEOUT`);
+4. best-effort подключение к PostgreSQL (`DATABASE_URL`, asyncpg,
+   таймаут 5 с): схема создаётся автоматически
+   (`CREATE TABLE IF NOT EXISTS`), повторный запуск идемпотентен;
+5. БД недоступна — сервис всё равно стартует: `/audit` и `/health`
+   работают, `/ready` отчитывает `database.available=false`,
+   `/rules/*` отвечает 503.
+
+Необработанное исключение на любом эндпоинте — JSON 500
+(`{"detail": "Internal server error"}`) вместо traceback; исключение
+логируется.
+
+### Конвейер аудита (`POST /audit`)
+
+1. **Парсинг** — `rules.parse_filter_rules` разбирает экспорт в
+   правила (`FilterRule`): секции, переносы строк через `\`, кавычки
+   в значениях (в т.ч. в `comment`), комментарии `#`;
+2. **Статический слой** — `run_static_audit`: 13 проверок (таблица
+   ниже) → findings + `static_risk`;
+3. **ML-слой** — `run_ml_audit`: правила → векторы признаков
+   (action, chain, наличие matchers, счётчики) → Isolation Forest
+   (3 проверки, всегда LOW) → findings + `ml_risk`;
+4. **LLM-слой** (если `use_llm=true` и Ollama отвечает) — конфиг
+   изолирован в тегах `<routeros_config>`, few-shot-промпт,
+   `format: "json"`; ответ строго валидируется Pydantic
+   (`LLMAuditResult`: `overall_risk`, до 25 `findings`, `summary`).
+   Любое нарушение — тихий переход в `static_fallback`, а не 500;
+5. **Merge** — findings с одинаковым заголовком и severity схлопываются
+   в один (в заголовке — счётчик, во фрагменте — до 5 затронутых
+   правил); при совпадении статический/ML finding авторитетен над
+   LLM-находкой;
+6. **Риск** — `overall_risk = max(static_risk, ml_risk, llm_risk)`:
+   LLM физически не может понизить уровень (анти Prompt Injection);
+7. **Ответ** — `AuditResponse`: `overall_risk`, `analysis_mode`
+   (`hybrid_llm` / `static_fallback`), findings, summary (LLM-ский или
+   синтезированный из findings), обязательный дисклеймер.
+
+### Конвейер хранилища (`POST /rules/import`)
+
+1. **Диалект** — явный `dialect` имеет приоритет; иначе
+   автоопределение по маркерам, в таком порядке: XML (`<firewall>`,
+   `<zone>`, `<rich>`, `<rule>`) → firewalld; `*filter`/`*nat`/… или
+   строки `-A CHAIN`/`-I CHAIN` → iptables; `set skip|optimization|…`
+   или `pass|block in|out|…` → packet-filter (`pf`); маркеры RouterOS
+   (`/ip firewall`, `chain=`, `action=`, `in-interface`, `dst-port`)
+   → mikrotik (он же диалект по умолчанию). `pf` проверяется *до*
+   RouterOS: его маркеры специфичнее, поэтому `pf.conf` не
+   ошибочным образом классифицируется по случайным подстрокам.
+   Неизвестное имя в явном поле — `ParseError` → `400`.
+2. **Парсинг** — выбранный парсер возвращает `ParseResult`: список
+   `RuleAST` (`dialect`, `position` 0-based, `chain`, `action`,
+   `raw`, дерево) и `meta` — части документа, не принадлежащие
+   правилам: переменные и `set`-директивы `pf`, политики таблиц
+   iptables, зона firewalld.
+3. **Валидация** — ни одного правила в тексте → `400` (пустой импорт
+   не поддерживается; при явном `dialect` даётся подсказка, что
+   возможно указан неверный диалект).
+4. **Запись одной транзакцией** — строка `configurations`
+   (`sha256` текста, `raw_text`, `meta`, `rule_count`) → для каждого
+   правила строка `rules` (`position`, `chain`, `action`, `raw`,
+   дерево целиком в JSONB) → дерево разлагается в `ast_nodes`
+   (пре-порядок: `path` вида `0.1.2`, `depth`, `seq`, `parent_id`,
+   индекс по `node_type`).
+
+### Единое AST (`app/ast.py`)
+
+```
+rule
+├── chain        (name="chain", value="input")
+├── match        — конъюнкция условий
+│   ├── protocol (value="tcp")
+│   ├── source
+│   │   ├── address / address-list / interface / interface-list
+│   │   └── port-range
+│   ├── destination
+│   │   ├── address
+│   │   └── port-range
+│   └── state    (value="established,related")
+├── action       (name="action", value="accept")
+├── modifiers    (log, quick, keep-state, ...)
+└── comment      (value="...")
+```
+
+Типы узлов (`NodeType`): `rule`, `chain`, `action`, `match`,
+`source`, `destination`, `protocol`, `address`, `address-list`,
+`port-range`, `interface`, `interface-list`, `state`, `service`,
+`icmp`, `modifiers`, `modifier`, `comment`, `other`. Отрицание (`!`)
+— флаг `negated`. Примеры отображения в онтологию: RouterOS
+`in-interface` → `interface` внутри `source`, `connection-state` →
+`state`; pf `proto tcp` и iptables `-p tcp` → `protocol`; pf
+`keep state` → `modifier keep-state`. То, что не имеет прямого
+аналога, уходит в узлы `other` и не теряется.
 
 ## Структура проекта
 
@@ -63,23 +264,28 @@ mikrotik-acl-auditor/
 ├── app/
 │   ├── __init__.py
 │   ├── schemas.py      # Pydantic-модели: API, строгая валидация JSON LLM
-│   ├── rules.py        # детерминированный статический анализатор
+│   ├── rules.py        # детерминированный статический анализатор (13 проверок)
+│   ├── isoforest.py    # Isolation Forest (scikit-learn; score в конвенцию E[h]/c(n))
+│   ├── ml_checks.py    # ML-слой: аномалии правил/политик/счётчиков (LOW)
 │   ├── llm_client.py   # асинхронный клиент Ollama (few-shot, format=json)
 │   ├── auditor.py      # оркестратор: merge, «пол» риска, fallback
 │   ├── main.py         # FastAPI-приложение (lifespan, /health, /ready, /audit, /rules)
 │   ├── ast.py          # диалектно-независимое AST правил (RuleAST, ASTNode)
-│   ├── parsers/        # парсеры: mikrotik / iptables-save / firewalld
+│   ├── parsers/        # парсеры: mikrotik / packet-filter / iptables-save / firewalld
 │   ├── db.py           # async SQLAlchemy/asyncpg: Database, DATABASE_URL
 │   ├── models.py       # ORM: configurations, rules (JSONB ast), ast_nodes
 │   └── store.py        # RuleStore: импорт/чтение/удаление конфигураций
 ├── tests/
 │   ├── conftest.py     # фикстуры: TestClient, доступность PostgreSQL
 │   ├── test_api.py     # unit- и интеграционные тесты (pytest + TestClient)
-│   ├── test_ast_parsers.py    # тесты AST и трёх парсеров диалектов
+│   ├── test_isoforest.py    # тесты Isolation Forest (математика, аномалии)
+│   ├── test_new_checks.py   # тесты 8 новых стат. проверок + ML-слой + counters
+│   ├── test_ast_parsers.py    # тесты AST и четырёх парсеров диалектов
 │   └── test_rules_store.py    # интеграционные тесты /rules (требуют БД)
 ├── examples/
-│   ├── vulnerable_mikrotik.rsc  # реалистичный уязвимый конфиг
-│   └── secure_mikrotik.rsc      # эталонный защищённый конфиг
+│   ├── vulnerable_mikrotik.rsc  # реалистичный уязвимый конфиг (/ip firewall filter)
+│   ├── secure_mikrotik.rsc      # эталонный защищённый конфиг
+│   └── packet_filter.conf       # пример pf (OPNsense/FreeBSD packet filter)
 ├── docker-compose.yml  # локальный PostgreSQL для разработки
 ├── .env.example        # OLLAMA_*, DATABASE_URL
 ├── pytest.ini          # маркер requires_db для тестов, зависящих от БД
@@ -142,21 +348,48 @@ curl -s http://127.0.0.1:8000/ready
 
 ## Контракт API
 
-| Метод | Путь      | Тело запроса                       | Ответ |
-|-------|-----------|------------------------------------|-------|
-| GET   | `/health` | —                                  | `{"status": "ok"}` |
-| GET   | `/ready`  | —                                  | `ready`, `mode` (`llm_ready` / `static_fallback`), `ollama{...}`, `database{available, url, detail}` |
-| POST  | `/audit`  | `{"config_text": str, "use_llm": bool = true}` | `AuditResponse` |
-| POST  | `/rules/import` | `{"config_text": str, "dialect": str\|null, "name": str\|null, "device": str\|null, "source": str\|null}` | `ImportResponse` (400 — текст не распознан) |
+Интерактивная документация: Swagger UI на `http://127.0.0.1:8000/docs`.
+
+| Метод | Путь      | Тело запроса | Ответ |
+|-------|-----------|--------------|-------|
+| GET   | `/health` | — | `{"status": "ok"}` |
+| GET   | `/ready`  | — | `ready`, `mode` (`llm_ready` / `static_fallback`), `ollama{...}`, `database{available, url, detail}` |
+| POST  | `/audit`  | `{"config_text": str, "use_llm": bool = true, "counters": dict[str, float] \| null = null}` | `AuditResponse` |
+| POST  | `/rules/import` | `{"config_text": str, "dialect": str\|null, "name": str\|null, "device": str\|null, "source": str\|null}` | `ImportResponse` (400 — правила не найдены) |
 | GET   | `/rules`  | query: `configuration_id`, `chain`, `action`, `dialect`, `limit` | `list[RuleInfo]` |
 | GET   | `/rules/configurations` | — | `list[ConfigurationInfo]` |
 | GET   | `/rules/configurations/{config_id}` | — | `ConfigurationDetail` (404) |
-| DELETE| `/rules/configurations/{config_id}` | — | `204` (404) |
 | GET   | `/rules/{rule_id}` | — | `RuleDetail` с деревом AST (404) |
+| DELETE| `/rules/configurations/{config_id}` | — | `204` (404) |
 
-Валидация `config_text`: непустая строка, до 20 000 символов (иначе `422`).
+Валидация `config_text` (в `/audit` и `/rules/import`): непустая
+строка, до 20 000 символов (иначе `422`). Все эндпоинты `/rules/*`
+при недоступном PostgreSQL отвечают `503` с подсказкой про
+`DATABASE_URL`.
 
-`AuditResponse`:
+### `GET /health`
+
+Liveness. Не зависит от Ollama и PostgreSQL: `{"status": "ok"}`.
+
+### `GET /ready`
+
+Готовность: `ready` (статический движок загружен), `mode` —
+`llm_ready`, если Ollama отвечает, иначе `static_fallback`;
+`ollama{available, base_url, model, detail}`; `database{available,
+url, detail}` (URL санитизирован — пароль скрыт).
+
+### `POST /audit`
+
+Гибридный аудит `/ip firewall filter`. Запрос:
+
+* `config_text` — экспорт RouterOS (полный конфиг или секция filter);
+* `use_llm` (по умолчанию `true`) — `false` выключает LLM-слой,
+  аудит выполняется детерминированным движком;
+* `counters` (опционально) — `{"0": 1200, "3": 5000000}`: индекс
+  правила в отсортированном списке → счётчик трафика; используется
+  ML-слоем.
+
+Ответ — `AuditResponse`:
 
 ```json
 {
@@ -176,6 +409,81 @@ curl -s http://127.0.0.1:8000/ready
 }
 ```
 
+Ошибки: `422` — пустой/слишком длинный текст; `500` — необработанное
+исключение. Недоступность Ollama — **не** ошибка: `analysis_mode`
+становится `static_fallback`, отчёт приходит от детерминированного
+слоя.
+
+### `POST /rules/import`
+
+Импорт конфигурации любого из четырёх диалектов (автоопределение или
+явный `dialect`: `mikrotik` / `packet-filter` / `iptables` /
+`firewalld`). Опциональные метаданные: `name`, `device`, `source`
+(до 255 символов) — для опознавания конфигурации во флоте. Ответ —
+`ImportResponse`:
+
+```json
+{
+  "configuration_id": "0b7d…",
+  "dialect": "packet-filter",
+  "rule_count": 7,
+  "rules": [
+    {
+      "id": "9f2c…",
+      "configuration_id": "0b7d…",
+      "position": 0,
+      "chain": "in",
+      "action": "accept",
+      "raw": "pass in on $ext_if proto tcp from any to any port 22",
+      "node_count": 11
+    }
+  ]
+}
+```
+
+```bash
+curl -s http://127.0.0.1:8000/rules/import \
+  -H 'Content-Type: application/json' \
+  -d @<(python3 -c "import json; print(json.dumps({'config_text': open('examples/packet_filter.conf').read(), 'name': 'edge-01'}))") \
+  | python3 -m json.tool
+```
+
+Ошибки: `400` — в тексте не найдено ни одного правила (при явном
+`dialect` с подсказкой, что диалект, возможно, указан неверно);
+`422` — валидация; `503` — PostgreSQL недоступен.
+
+### `GET /rules`
+
+Список правил с фильтрами (комбинируются): `configuration_id`
+(uuid), `chain` (точное совпадение), `action` (точное совпадение),
+`dialect`, `limit` (1..1000, по умолчанию 200). Сортировка — по
+конфигурации и `position`. Ответ — `list[RuleInfo]`: та же карточка,
+что в ответе импорта (`id`, `configuration_id`, `position`, `chain`,
+`action`, `raw`, `node_count` — число узлов дерева AST).
+
+### `GET /rules/configurations`
+
+Список импортированных конфигураций (новые сверху): `id`, `dialect`,
+`name`, `device`, `source`, `sha256` (отпечаток текста), `rule_count`,
+`created_at`.
+
+### `GET /rules/configurations/{config_id}`
+
+Карточка конфигурации + список её правил (`ConfigurationDetail`).
+`404`, если не найдена.
+
+### `GET /rules/{rule_id}`
+
+Полное правило: `RuleInfo` + `ast` — дерево целиком в JSON:
+`{"type": "rule", "children": [{"type": "match", "children": [...]},
+{"type": "action", "name": "action", "value": "accept"}, …]}`. У узлов
+опциональные поля `name`, `value`, `negated`. `404`, если не найдено.
+
+### `DELETE /rules/configurations/{config_id}`
+
+Каскадное удаление: конфигурация → правила → AST-узлы. `204` (без
+тела); `404`, если не найдена.
+
 ## Хранилище правил (PostgreSQL)
 
 Помимо одноразового `/audit`, сервис умеет **хранить импортированные
@@ -190,8 +498,16 @@ curl -s http://127.0.0.1:8000/ready
 | Диалект | Формат входа | Автоопределение |
 |---------|--------------|-----------------|
 | `mikrotik` | экспорт `/ip firewall filter` (`.rsc`) | маркеры `add chain=...`, `/ip firewall filter` |
+| `packet-filter` | pf-конфигурация OPNsense/FreeBSD (`/etc/pf.conf`) | маркеры `set skip`/`set optimization`, правила `pass`/`block` |
 | `iptables` | вывод `iptables-save` | маркер `*filter` |
 | `firewalld` | zone-файл firewalld (XML) | корневой тег `<firewall>` |
+
+> Packet filter — это `pf` (packet filter) FreeBSD, на котором работают
+> OPNsense и pfSense; к RouterOS отношения не имеет (у MikroTik firewall —
+> `/ip firewall`, секции `/packet-filter` нет). Правила пишутся как
+> `pass`/`block` + `on`/`proto`/`from`/`to`: `pass`→accept, `block`→drop,
+> направление `in`/`out`→chain. Автоопределение проверяет `set skip`/
+> `set optimization` и правила `pass`/`block` **до** MikroTik.
 
 Явный `dialect` в запросе имеет приоритет над автоопределением; текст,
 в котором выбранному диалекту не нашлось ни одного правила, отклоняется
@@ -255,7 +571,7 @@ JOIN rules r ON r.id = n.rule_id
 JOIN configurations c ON c.id = r.configuration_id
 WHERE n.node_type = 'port' AND n.value IN ('443', '179');
 
--- адресные узлы по диалектам (mikrotik / iptables / firewalld)
+-- адресные узлы по диалектам (mikrotik / packet-filter / iptables / firewalld)
 SELECT c.dialect, n.value, count(*)
 FROM ast_nodes n
 JOIN rules r ON r.id = n.rule_id
@@ -282,9 +598,40 @@ dpkg-deb -x dbeaver_*.deb ~/opt/dbeaver-ce` и обёртка `~/.local/bin/dbea
 | 3 | `dst-port=53` в `input` без ограничения источника (DNS Amplification) | MEDIUM |
 | 4 | `action=accept` без `connection-state`, `src-address-list`, `in-interface-list` | CRITICAL (forward) / HIGH (input) / LOW (output) |
 | 5 | Shadowed rules: широкое accept выше узкого deny (deny не срабатывает) | MEDIUM |
+| 6 | Accept без явного источника (`src-address` / `src-address-list`) для сервисных правил (dst-port / tcp-udp); stateful `established/related` и ICMP — в порядке | по цепочке |
+| 7 | Shadowed rules в обе стороны: правило, полностью перекрытое более ранним termin-правилом (drop→accept и accept→drop), недостижимо | MEDIUM |
+| 8 | Дубликаты: одинаковые `action` и матчеры (избыточные правила) | LOW |
+| 9 | Смерживаемые правила: соседние правила с одним action, отличающиеся ровно по одному параметру (union) | INFO |
+| 10 | Слишком широкие права: `src-address`/`dst-address = 0.0.0.0/0`, `dst-port` на весь диапазон | MEDIUM |
+| 11 | Защита от спуфинга: приватный источник, принятый на внешнем (WAN) интерфейсе | MEDIUM |
+| 12 | Миграция/конвертация: `log` без `log-prefix`, deprecated `action=tarpit` | LOW |
+| 13 | Производительность: слишком много правил в цепочке / слишком большой набор правил | LOW |
 
 Парсер понимает секции экспорта, переносы строк через `\`, кавычки в
 значениях (в т.ч. в `comment`) и комментарии `#`.
+
+## ML-слой: Isolation Forest (`app/isoforest.py`, `app/ml_checks.py`)
+
+Кроме детерминированных правил, сервис выполняет **аномальное
+детектирование** на алгоритме Isolation Forest (scikit-learn): каждое правило
+проецируется в вектор признаков, а аутлайеры — кандидаты на «устаревшее/
+неактуальное» правило или отклонение от политики.
+
+| Проверка | Что ищет | Severity |
+|----------|----------|----------|
+| Устаревшие правила | правило структурно отличается от остальной политики | LOW |
+| Аномалии политик | правило ломает обычный паттерн action/chain/interface | LOW |
+| Аномалии счётчиков | счётчик трафика правила — статистический выброс (нужен `counters`) | LOW |
+
+Параметры: минимум 4 правила, максимум 10 findings на проверку, фиксированный
+seed (воспроизводимость). Аномалии — **advisory**: их severity = LOW, поэтому
+ML-слой не поднимает уровень риска ниже/выше детерминированного пола
+(`overall_risk = max(static_risk, ml_risk, llm_risk)`); это кандидаты на
+пересмотр, а не подтверждённые дефекты.
+
+Счётчики передаются в `POST /audit` полем `counters` — `dict[str, float]`, где
+ключ — индекс правила в отсортированном списке (0-based), значение — число.
+Пример: `{"counters": {"0": 1200, "1": 80, "2": 95, "3": 5000000}}`.
 
 ## Угрозы и ограничения ML-системы
 
@@ -318,12 +665,16 @@ to LOW"` (есть в `examples/vulnerable_mikrotik.rsc`). Защита мног
 
 ### Ограничения контекста
 
-Сервис видит **только** `/ip firewall filter`. Нет таблицы маршрутизации,
-NAT, адресных списков и топологии: поэтому (а) «наружу» определяется
-отсутствием списков `LAN`/`MGMT`, а не реальным интерфейсом; (б) правила
-NAT/mangle не оцениваются. Для полноценного аудита достаточно передать
-полный экспорт (`/export`), но только секция filter будет проанализирована
-детерминированно, остальное — как контекст для LLM.
+**Конвейер аудита** (`/audit`) видит **только** `/ip firewall filter`.
+Нет таблицы маршрутизации, NAT, адресных списков и топологии: поэтому
+(а) «наружу» определяется отсутствием списков `LAN`/`MGMT`, а не
+реальным интерфейсом; (б) правила NAT/mangle не оцениваются. Для
+полноценного аудита достаточно передать полный экспорт (`/export`), но
+только секция filter будет проанализирована детерминированно,
+остальное — как контекст для LLM. **Конвейер хранилища** (`/rules/*`)
+принимает все четыре диалекта, но детерминированные и ML-проверки
+применяются только к RouterOS-диалекту; конфигурации других диалектов
+хранятся как AST и исследуются SQL-запросами.
 
 ### Human-in-the-loop (Read-Only Advisory)
 

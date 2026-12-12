@@ -72,6 +72,25 @@ FIREWALLD_SAMPLE = """<firewall>
 </firewall>
 """
 
+PACKET_FILTER_SAMPLE = """# OPNsense / FreeBSD pf (packet filter) — /etc/pf.conf
+set skip on lo0
+set optimization normal
+ext_if="em0"
+int_if="em1"
+lan_net="192.168.1.0/24"
+
+# allow established/related back in
+pass in quick on $int_if inet proto tcp from any to any flags S/SA keep state
+# ssh from the LAN only
+pass in on $int_if inet proto tcp from $lan_net to any port 22 keep state
+# ssh open from any on the WAN (mgmt exposed)
+pass in on $ext_if inet proto tcp from any to any port 22 keep state
+# dns open from any in inbound (amplification risk)
+pass in inet proto udp from any to any port 53
+# block spoofed private sources on the WAN
+block in on $ext_if inet proto tcp from ! 10.0.0.0/8 to any log
+"""
+
 
 # --- AST-модели --------------------------------------------------------------
 
@@ -139,6 +158,7 @@ def test_detect_dialects() -> None:
     assert detect_dialect(MIKROTIK_SAMPLE) == "mikrotik"
     assert detect_dialect(IPTABLES_SAMPLE) == "iptables"
     assert detect_dialect(FIREWALLD_SAMPLE) == "firewalld"
+    assert detect_dialect(PACKET_FILTER_SAMPLE) == "packet-filter"
     # без маркеров — диалект по умолчанию
     assert detect_dialect("") == "mikrotik"
 
@@ -322,4 +342,93 @@ def test_iptables_comment_and_user_chain() -> None:
     # jump в пользовательскую цепь — действие не нормализуется
     assert rule.action == "DROP_LOG"
     assert rule.root.find(NodeType.ACTION)[0].value == "DROP_LOG"
+
+
+# --- packet-filter -----------------------------------------------------------
+
+
+def test_packet_filter_rule_structure() -> None:
+    rule = parse_configuration(PACKET_FILTER_SAMPLE).rules[1]
+    assert rule.chain == "in"
+    assert rule.action == "accept"
+    assert rule.dialect == "packet-filter"
+    # raw сохраняет исходную строку с переменными ($int_if, $lan_net)
+    assert "pass in on $int_if" in rule.raw
+    match = rule.root.find(NodeType.MATCH)[0]
+    # proto tcp
+    assert match.find(NodeType.PROTOCOL)[0].value == "tcp"
+    # from $lan_net -> source/address (значение подставлено)
+    source = rule.root.find(NodeType.SOURCE)[0]
+    assert source.find(NodeType.ADDRESS)[0].value == "192.168.1.0/24"
+    # on $int_if -> source/interface
+    assert source.find(NodeType.INTERFACE)[0].value == "em1"
+    # to any port 22 -> destination/{address, port-range}
+    dest = rule.root.find(NodeType.DESTINATION)[0]
+    assert dest.find(NodeType.ADDRESS)[0].value == "any"
+    port = dest.find(NodeType.PORT_RANGE)[0]
+    assert port.name == "dst-port"
+    assert port.value == "22"
+
+
+def test_packet_filter_state_and_negation() -> None:
+    # keep state -> modifier keep-state
+    keep = next(
+        m for m in parse_configuration(PACKET_FILTER_SAMPLE).rules[0].root.find(NodeType.MODIFIER)
+        if m.name == "keep-state"
+    )
+    assert keep.value is None
+    # flags S/SA -> OTHER
+    flags = next(
+        n for n in parse_configuration(PACKET_FILTER_SAMPLE).rules[0].root.find(NodeType.OTHER)
+        if n.name == "flags"
+    )
+    assert flags.value == "S/SA"
+    # from ! 10.0.0.0/8 — отрицание сохраняется флагом negated
+    negated = next(
+        a for a in parse_configuration(PACKET_FILTER_SAMPLE).rules[4].root.find(NodeType.ADDRESS)
+        if a.name == "from"
+    )
+    assert negated.value == "10.0.0.0/8"
+    assert negated.negated is True
+
+
+def test_packet_filter_modifiers() -> None:
+    rule = parse_configuration(PACKET_FILTER_SAMPLE).rules[0]
+    by_name = {m.name: m.value for m in rule.root.find(NodeType.MODIFIER)}
+    assert "quick" in by_name
+    assert "keep-state" in by_name
+    # modifiers собраны под одним узлом MODIFIERS
+    assert rule.root.find(NodeType.MODIFIERS)[0].children == rule.root.find(NodeType.MODIFIER)
+
+    # log -> modifier
+    log_rule = parse_configuration(PACKET_FILTER_SAMPLE).rules[4]
+    assert {m.name for m in log_rule.root.find(NodeType.MODIFIER)} == {"log"}
+
+
+def test_packet_filter_meta_and_positions() -> None:
+    result = parse_configuration(PACKET_FILTER_SAMPLE)
+    assert result.dialect == "packet-filter"
+    # переменные и set-директивы — в meta, а не в правилах
+    assert result.meta["variables"] == {
+        "ext_if": "em0",
+        "int_if": "em1",
+        "lan_net": "192.168.1.0/24",
+    }
+    assert "set skip on lo0" in result.meta["set"]
+    assert len(result.rules) == 5
+    assert all(r.dialect == "packet-filter" for r in result.rules)
+    assert [r.position for r in result.rules] == [0, 1, 2, 3, 4]
+
+
+def test_packet_filter_explicit_dialect_and_mismatch() -> None:
+    # явный диалект: одиночная команда pf парсится
+    bare = parse_configuration(
+        "pass in inet proto tcp from any to any port 22", dialect="packet-filter"
+    )
+    assert bare.rules[0].chain == "in"
+    assert bare.rules[0].action == "accept"
+    # iptables-текст под диалектом packet-filter — правил нет (нет pass/block)
+    mismatch = parse_configuration(IPTABLES_SAMPLE, dialect="packet-filter")
+    assert mismatch.dialect == "packet-filter"
+    assert mismatch.rules == []
 

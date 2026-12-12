@@ -80,6 +80,14 @@ class AuditRequest(BaseModel):
         default=True,
         description="Если false — выполняется только детерминированный слой.",
     )
+    counters: dict[str, float] | None = Field(
+        default=None,
+        description=(
+            "Необязательные счётчики трафика по индексам правил (ключ = индекс "
+            "правила в отсортированном списке, значение = числовое значение). "
+            "Используются для ML-проверки аномалий счётчиков."
+        ),
+    )
 
     @field_validator("config_text")
     @classmethod
@@ -169,7 +177,7 @@ class ReadinessResponse(BaseModel):
 
 # --- хранилище правил (PostgreSQL) -------------------------------------------
 
-DialectName = Literal["mikrotik", "iptables", "firewalld"]
+DialectName = Literal["mikrotik", "iptables", "firewalld", "packet-filter"]
 
 
 class ImportRequest(BaseModel):
@@ -180,8 +188,9 @@ class ImportRequest(BaseModel):
         min_length=1,
         max_length=MAX_CONFIG_CHARS,
         description=(
-            "Текст конфигурации firewall: экспорт RouterOS, вывод "
-            "iptables-save или XML rich-rules firewalld."
+            "Текст конфигурации firewall: экспорт RouterOS (/ip firewall filter), "
+            "pf-конфигурация OPNsense/FreeBSD (packet-filter), вывод iptables-save "
+            "или XML rich-rules firewalld."
         ),
     )
     dialect: DialectName | None = Field(

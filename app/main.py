@@ -159,8 +159,8 @@ def create_app(ollama_client: OllamaClient | None = None, database: Database | N
         summary="Импорт конфигурации: парсинг диалектом + AST в PostgreSQL",
     )
     async def import_rules(request: ImportRequest) -> ImportResponse:
-        """Разобрать конфигуцию (mikrotik / iptables / firewalld, автоопределение)
-        и сохранить каждое правило как AST-дерево в PostgreSQL."""
+        """Разобрать конфигуцию (mikrotik / packet-filter / iptables / firewalld,
+        автоопределение) и сохранить каждое правило как AST-дерево в PostgreSQL."""
         try:
             return await _store().save_configuration(
                 config_text=request.config_text,
@@ -182,7 +182,9 @@ def create_app(ollama_client: OllamaClient | None = None, database: Database | N
         configuration_id: uuid.UUID | None = Query(default=None),
         chain: str | None = Query(default=None, description="Точное совпадение chain"),
         action: str | None = Query(default=None, description="Точное совпадение action"),
-        dialect: str | None = Query(default=None, description="mikrotik / iptables / firewalld"),
+        dialect: str | None = Query(
+            default=None, description="mikrotik / packet-filter / iptables / firewalld"
+        ),
         limit: int = Query(default=200, ge=1, le=1000),
     ) -> list[RuleInfo]:
         return await _store().list_rules(

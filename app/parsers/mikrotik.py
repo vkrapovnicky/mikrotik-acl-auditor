@@ -57,8 +57,11 @@ def _mark(value: str) -> tuple[str, bool]:
     return value, False
 
 
-def build_rule_ast(rule: FilterRule, position: int) -> RuleAST:
-    """Построить AST из одного распарсенного правила RouterOS."""
+def build_rule_ast(rule: FilterRule, position: int, dialect: str = DIALECT) -> RuleAST:
+    """Построить AST из одного распарсенного правила RouterOS.
+
+    :param dialect: метка ``RuleAST.dialect`` (по умолчанию ``"mikrotik"``).
+    """
     root = ASTNode(type=NodeType.RULE)
     root.add(ASTNode(type=NodeType.CHAIN, name="chain", value=rule.chain))
     if rule.action is not None:
@@ -110,7 +113,7 @@ def build_rule_ast(rule: FilterRule, position: int) -> RuleAST:
         root.add(ASTNode(type=NodeType.COMMENT, name="comment", value=comment))
 
     return RuleAST(
-        dialect=DIALECT,
+        dialect=dialect,
         position=position,
         chain=rule.chain,
         action=rule.action,

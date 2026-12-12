@@ -19,7 +19,8 @@ from collections import Counter
 from typing import Literal
 
 from .llm_client import OllamaClient, OllamaError
-from .rules import StaticAuditResult, run_static_audit
+from .ml_checks import run_ml_audit
+from .rules import StaticAuditResult, parse_filter_rules, run_static_audit
 from .schemas import (
     DISCLAIMER,
     AuditRequest,
@@ -30,6 +31,7 @@ from .schemas import (
     ReadinessResponse,
     RiskLevel,
     RISK_RANK,
+    highest_risk,
 )
 
 logger = logging.getLogger(__name__)
@@ -76,7 +78,14 @@ class AuditService:
     async def audit(self, request: AuditRequest) -> AuditResponse:
         """Выполнить гибридный аудит конфигурации."""
         started = time.perf_counter()
-        static: StaticAuditResult = run_static_audit(request.config_text)
+        rules = parse_filter_rules(request.config_text)
+        static: StaticAuditResult = run_static_audit(request.config_text, rules=rules)
+
+        # ML layer: Isolation-Forest anomaly detection on the same rules.
+        ml = run_ml_audit(rules, counters=request.counters)
+        logger.info(
+            "ml layer: %d finding(s), risk=%s", len(ml.findings), ml.risk
+        )
 
         llm_result: LLMAuditResult | None = None
         mode: Literal["hybrid_llm", "static_fallback"] = "static_fallback"
@@ -89,10 +98,13 @@ class AuditService:
                     "LLM layer unavailable, using static fallback: %s", exc
                 )
 
+        # ML findings are deterministic, so they join the static floor and are
+        # deduplicated together with static findings before the LLM is added.
+        combined = static.findings + ml.findings
         findings = self._merge_findings(
-            self._group_duplicates(static.findings), llm_result
+            self._group_duplicates(combined), llm_result
         )
-        overall = self._resolve_risk(static.risk, llm_result)
+        overall = self._resolve_risk(static.risk, ml.risk, llm_result)
         summary = self._build_summary(findings, llm_result, mode)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         logger.info(
@@ -182,14 +194,16 @@ class AuditService:
 
     @staticmethod
     def _resolve_risk(
-        static_risk: RiskLevel, llm: LLMAuditResult | None
+        static_risk: RiskLevel,
+        ml_risk: RiskLevel,
+        llm: LLMAuditResult | None,
     ) -> RiskLevel:
-        """Защита от Prompt Injection: итог не ниже уровня статического слоя."""
+        """Защита от Prompt Injection: итог не ниже уровня детерминированных
+        слоёв (статика + ML). LLM может только повысить риск."""
+        deterministic = highest_risk(static_risk, ml_risk)
         if llm is None:
-            return static_risk
-        if RISK_RANK[static_risk] >= RISK_RANK[llm.overall_risk]:
-            return static_risk
-        return llm.overall_risk
+            return deterministic
+        return highest_risk(deterministic, llm.overall_risk)
 
     @staticmethod
     def _build_summary(

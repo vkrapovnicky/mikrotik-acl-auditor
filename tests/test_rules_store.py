@@ -26,6 +26,13 @@ FIREWALLD_SAMPLE = """<firewall><zone name="public"><rich>
 <policy action="accept"/></rule>
 </rich></zone></firewall>"""
 
+PACKET_FILTER_SAMPLE = """\
+set skip on lo0
+ext_if="em0"
+pass in on $ext_if inet proto tcp from any to any port 22 keep state
+block in on $ext_if
+"""
+
 
 @pytest.mark.requires_db
 def test_ready_reports_database(db_client) -> None:
@@ -101,16 +108,35 @@ def test_import_firewalld(db_client) -> None:
 
 
 @pytest.mark.requires_db
+def test_import_packet_filter(db_client) -> None:
+    r = db_client.post("/rules/import", json={"config_text": PACKET_FILTER_SAMPLE})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["dialect"] == "packet-filter"
+    assert data["rule_count"] == 2
+    rule = db_client.get(f"/rules/{data['rules'][0]['id']}").json()
+    # pf: направление in -> chain "in", pass -> action "accept"
+    assert rule["chain"] == "in"
+    assert rule["action"] == "accept"
+    # дерево AST сохраняется как у других диалектов
+    assert rule["ast"]["type"] == "rule"
+    assert rule["node_count"] >= 3
+
+
+@pytest.mark.requires_db
 def test_rules_list_filters(db_client) -> None:
     db_client.post("/rules/import", json={"config_text": VULNERABLE})
     db_client.post("/rules/import", json={"config_text": IPTABLES_SAMPLE})
+    db_client.post("/rules/import", json={"config_text": PACKET_FILTER_SAMPLE})
 
     r = db_client.get("/rules")
     assert r.status_code == 200
-    assert len(r.json()) == 13  # 10 mikrotik + 3 iptables
+    assert len(r.json()) == 15  # 10 mikrotik + 3 iptables + 2 packet-filter
 
     r = db_client.get("/rules", params={"dialect": "iptables"})
     assert len(r.json()) == 3
+    r = db_client.get("/rules", params={"dialect": "packet-filter"})
+    assert len(r.json()) == 2
     r = db_client.get("/rules", params={"chain": "input", "action": "accept"})
     assert all(x["chain"] == "input" and x["action"] == "accept" for x in r.json())
     assert len(r.json()) >= 1
