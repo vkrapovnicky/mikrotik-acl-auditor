@@ -1,0 +1,23 @@
+# PostgreSQL для хранилища распарсенных firewall-правил (AST).
+# Запуск:  docker compose up -d postgres
+# Подключение:  DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/acl_auditor
+services:
+  postgres:
+    image: postgres:18-alpine
+    container_name: acl-auditor-postgres
+    environment:
+      POSTGRES_DB: acl_auditor
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d acl_auditor"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:

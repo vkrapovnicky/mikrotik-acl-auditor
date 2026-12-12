@@ -66,12 +66,23 @@ mikrotik-acl-auditor/
 │   ├── rules.py        # детерминированный статический анализатор
 │   ├── llm_client.py   # асинхронный клиент Ollama (few-shot, format=json)
 │   ├── auditor.py      # оркестратор: merge, «пол» риска, fallback
-│   └── main.py         # FastAPI-приложение (lifespan, /health, /ready, /audit)
+│   ├── main.py         # FastAPI-приложение (lifespan, /health, /ready, /audit, /rules)
+│   ├── ast.py          # диалектно-независимое AST правил (RuleAST, ASTNode)
+│   ├── parsers/        # парсеры: mikrotik / iptables-save / firewalld
+│   ├── db.py           # async SQLAlchemy/asyncpg: Database, DATABASE_URL
+│   ├── models.py       # ORM: configurations, rules (JSONB ast), ast_nodes
+│   └── store.py        # RuleStore: импорт/чтение/удаление конфигураций
 ├── tests/
-│   └── test_api.py     # unit- и интеграционные тесты (pytest + TestClient)
+│   ├── conftest.py     # фикстуры: TestClient, доступность PostgreSQL
+│   ├── test_api.py     # unit- и интеграционные тесты (pytest + TestClient)
+│   ├── test_ast_parsers.py    # тесты AST и трёх парсеров диалектов
+│   └── test_rules_store.py    # интеграционные тесты /rules (требуют БД)
 ├── examples/
 │   ├── vulnerable_mikrotik.rsc  # реалистичный уязвимый конфиг
 │   └── secure_mikrotik.rsc      # эталонный защищённый конфиг
+├── docker-compose.yml  # локальный PostgreSQL для разработки
+├── .env.example        # OLLAMA_*, DATABASE_URL
+├── pytest.ini          # маркер requires_db для тестов, зависящих от БД
 ├── requirements.txt
 └── README.md
 ```
@@ -95,12 +106,16 @@ cp .env.example .env          # OLLAMA_URL, OLLAMA_MODEL, OLLAMA_TIMEOUT, ...
 # .env подхватывается автоматически при старте; явно заданные
 # переменные окружения имеют приоритет (load_dotenv(override=False))
 
+# 2b. (опционально) PostgreSQL для хранилища правил /rules
+docker compose up -d postgres # или локальный кластер + DATABASE_URL в .env
+
 # 3. Запуск API
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 # Swagger UI: http://127.0.0.1:8000/docs
 
 # 4. Тесты
-pytest -v
+pytest -v                 # все тесты (тесты с БД требуют PostgreSQL)
+pytest -m "not requires_db"  # только тесты без БД
 ```
 
 Пример запроса:
@@ -130,8 +145,14 @@ curl -s http://127.0.0.1:8000/ready
 | Метод | Путь      | Тело запроса                       | Ответ |
 |-------|-----------|------------------------------------|-------|
 | GET   | `/health` | —                                  | `{"status": "ok"}` |
-| GET   | `/ready`  | —                                  | `ready`, `mode` (`llm_ready` / `static_fallback`), `ollama{available, base_url, model, detail}` |
+| GET   | `/ready`  | —                                  | `ready`, `mode` (`llm_ready` / `static_fallback`), `ollama{...}`, `database{available, url, detail}` |
 | POST  | `/audit`  | `{"config_text": str, "use_llm": bool = true}` | `AuditResponse` |
+| POST  | `/rules/import` | `{"config_text": str, "dialect": str\|null, "name": str\|null, "device": str\|null, "source": str\|null}` | `ImportResponse` (400 — текст не распознан) |
+| GET   | `/rules`  | query: `configuration_id`, `chain`, `action`, `dialect`, `limit` | `list[RuleInfo]` |
+| GET   | `/rules/configurations` | — | `list[ConfigurationInfo]` |
+| GET   | `/rules/configurations/{config_id}` | — | `ConfigurationDetail` (404) |
+| DELETE| `/rules/configurations/{config_id}` | — | `204` (404) |
+| GET   | `/rules/{rule_id}` | — | `RuleDetail` с деревом AST (404) |
 
 Валидация `config_text`: непустая строка, до 20 000 символов (иначе `422`).
 
@@ -154,6 +175,103 @@ curl -s http://127.0.0.1:8000/ready
   "disclaimer": "обязательное предупреждение о верификации человеком"
 }
 ```
+
+## Хранилище правил (PostgreSQL)
+
+Помимо одноразового `/audit`, сервис умеет **хранить импортированные
+конфигурации**: каждое правило разбирается в диалектно-независимое AST
+(`app/ast.py`) и пишется в PostgreSQL — и как JSONB (`rules.ast`), и как
+нормализованные строки (`ast_nodes`), по которым ходят SQL-запросы
+наподобие «все правила с `action=drop`» или «все правила, ссылающиеся на
+порт 443».
+
+### Поддерживаемые диалекты
+
+| Диалект | Формат входа | Автоопределение |
+|---------|--------------|-----------------|
+| `mikrotik` | экспорт `/ip firewall filter` (`.rsc`) | маркеры `add chain=...`, `/ip firewall filter` |
+| `iptables` | вывод `iptables-save` | маркер `*filter` |
+| `firewalld` | zone-файл firewalld (XML) | корневой тег `<firewall>` |
+
+Явный `dialect` в запросе имеет приоритет над автоопределением; текст,
+в котором выбранному диалекту не нашлось ни одного правила, отклоняется
+с `400` (пустой импорт не поддерживается).
+
+### Настройка PostgreSQL
+
+```bash
+# вариант 1: docker-compose (локальный кластер для разработки)
+docker compose up -d postgres
+# слушает 127.0.0.1:5432, БД acl_auditor, пользователь postgres
+
+# вариант 2: любой доступный PostgreSQL — задайте DATABASE_URL в .env:
+# DATABASE_URL=postgresql+asyncpg://user:pass@host:5432/dbname
+```
+
+Схема (3 таблицы) создаётся автоматически при первом подключении
+(`configurations -> rules -> ast_nodes`, каскадное удаление).
+`rules.ast` — JSONB-дерево; `ast_nodes` — adjacency-list (path, depth,
+seq) с индексом по `node_type` для SQL-фильтров.
+
+### Грациозная деградация
+
+Без доступного PostgreSQL сервис **не падает**:
+
+* `/audit`, `/health` — работают как раньше;
+* `/ready` — поле `database.available=false` (+ `detail` с причиной);
+* все `/rules/*` — `503` с подсказкой про `DATABASE_URL`.
+
+В тестах БД-зависимые кейсы помечены маркером `requires_db` и
+автоматически пропускаются, если PostgreSQL недоступен.
+
+### Просмотр БД в DBeaver
+
+На этой машине установлен **DBeaver CE 26.1.5** (Kali-пакет, распакован без
+root в `~/opt/dbeaver-ce`, работает на системном OpenJDK):
+
+* запуск: `dbeaver` (обёртка в `~/.local/bin`) или ярлык «DBeaver» в меню;
+* воркспейс зафиксирован в `~/.local/share/DBeaverData/workspace` — в
+  проекте `General` уже есть готовое соединение **`acl-auditor`**:
+  `127.0.0.1:5432`, база `acl_auditor`, пользователь `postgres`,
+  trust-аутентификация (пароль не нужен); JDBC-драйвер
+  `postgresql-42.7.15.jar` лежит в самом проекте
+  (`.dbeaver-data-projects/.metadata/.plugins/org.jkiss.dbeaver.model/drivers/`).
+
+Если PostgreSQL поднят через `docker compose` (пароль `postgres`), просто
+допишите пароль в настройках соединения. Удобные запросы по `ast_nodes`:
+
+```sql
+-- все правила с действием drop во всех импортированных конфигурациях
+SELECT c.name AS configuration, c.dialect, r.chain, r.position
+FROM rules r
+JOIN configurations c ON c.id = r.configuration_id
+WHERE r.action = 'drop'
+ORDER BY c.name, r.position;
+
+-- в каких конфигурациях встречается порт 443 (любая позиция в AST)
+SELECT DISTINCT c.name AS configuration, r.chain, r.position
+FROM ast_nodes n
+JOIN rules r ON r.id = n.rule_id
+JOIN configurations c ON c.id = r.configuration_id
+WHERE n.node_type = 'port' AND n.value IN ('443', '179');
+
+-- адресные узлы по диалектам (mikrotik / iptables / firewalld)
+SELECT c.dialect, n.value, count(*)
+FROM ast_nodes n
+JOIN rules r ON r.id = n.rule_id
+JOIN configurations c ON c.id = r.configuration_id
+WHERE n.node_type = 'address'
+GROUP BY 1, 2
+ORDER BY 3 DESC;
+```
+
+Если готовое соединение не подхватилось (редко бывает после обновления
+DBeaver) — New Connection → *From URL* →
+`jdbc:postgresql://postgres@127.0.0.1:5432/acl_auditor`.
+
+Переустановка DBeaver без root (если нужно): `apt-get download dbeaver &&
+dpkg-deb -x dbeaver_*.deb ~/opt/dbeaver-ce` и обёртка `~/.local/bin/dbeaver`
+остаётся прежней.
 
 ## Детерминированные проверки (`app/rules.py`)
 
@@ -233,5 +351,6 @@ NAT/mangle не оцениваются. Для полноценного ауди
   экспортов целесообразна предварительная фильтрация до секции filter.
 * Перспективы: оценка `/ip firewall nat` и address-list, интеграция с
   `/export` напрямую по API (с подтверждением инженера), историзация
-  отчётов, мультиязычный вывод (RU/EN) переключением в system prompt.
+  отчётов аудита (хранилище импортированных конфигураций с AST уже есть),
+  мультиязычный вывод (RU/EN) переключением в system prompt.
 

@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import uuid
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -146,9 +148,96 @@ class OllamaStatus(BaseModel):
     detail: str | None = None
 
 
+class DatabaseStatus(BaseModel):
+    """Состояние PostgreSQL-хранилища на момент readiness-проверки."""
+
+    available: bool
+    url: str = "disabled"
+    detail: str | None = None
+
+
 class ReadinessResponse(BaseModel):
     """Ответ readiness-проверки."""
 
     ready: bool
     mode: Literal["llm_ready", "static_fallback"]
     ollama: OllamaStatus
+    database: DatabaseStatus = Field(
+        default_factory=lambda: DatabaseStatus(available=False, url="disabled")
+    )
+
+
+# --- хранилище правил (PostgreSQL) -------------------------------------------
+
+DialectName = Literal["mikrotik", "iptables", "firewalld"]
+
+
+class ImportRequest(BaseModel):
+    """Тело запроса ``POST /rules/import``."""
+
+    config_text: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_CONFIG_CHARS,
+        description=(
+            "Текст конфигурации firewall: экспорт RouterOS, вывод "
+            "iptables-save или XML rich-rules firewalld."
+        ),
+    )
+    dialect: DialectName | None = Field(
+        default=None,
+        description="Диалект конфигурации; по умолчанию определяется автоматически.",
+    )
+    name: str | None = Field(default=None, max_length=255, description="Имя конфигурации")
+    device: str | None = Field(
+        default=None, max_length=255, description="Устройство-источник (hostname/IP роутера)"
+    )
+    source: str | None = Field(
+        default=None, max_length=255, description="Откуда взята конфигурация (export, API, файл)"
+    )
+
+
+class RuleInfo(BaseModel):
+    """Короткая карточка правила (для списков)."""
+
+    id: uuid.UUID
+    configuration_id: uuid.UUID
+    position: int
+    chain: str | None
+    action: str | None
+    raw: str
+    node_count: int
+
+
+class ConfigurationInfo(BaseModel):
+    """Карточка импортированной конфигурации."""
+
+    id: uuid.UUID
+    dialect: str
+    name: str | None
+    device: str | None
+    source: str | None
+    sha256: str
+    rule_count: int
+    created_at: datetime
+
+
+class ConfigurationDetail(ConfigurationInfo):
+    """Конфигурация со списком её правил."""
+
+    rules: list[RuleInfo] = Field(default_factory=list)
+
+
+class RuleDetail(RuleInfo):
+    """Полное правило: мета-поля + дерево AST (JSON)."""
+
+    ast: dict
+
+
+class ImportResponse(BaseModel):
+    """Ответ ``POST /rules/import``."""
+
+    configuration_id: uuid.UUID
+    dialect: str
+    rule_count: int
+    rules: list[RuleInfo]
