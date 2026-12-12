@@ -22,13 +22,13 @@
 
 Соответствие элементов узлам AST:
 
-    <source address=...>     -> match/source/address
-    <destination address=...>-> match/destination/address
+    <source address=...>     -> match/source/address (name="src-address")
+    <destination address=...>-> match/destination/address (name="dst-address")
     <service name=...>       -> match/service
-    <port port=.. protocol=..> -> match/destination/port-range + match/protocol
+    <port port=.. protocol=..> -> match/destination/port-range (name="dst-port")
+                                + match/protocol
     <protocol value=...>     -> match/protocol
-    <icmp name=...>          -> match/icmp
-    <icmpv6-type name=...>   -> match/icmp
+    <icmp|icmpv6|icmpv6-type name=...> -> match/icmp (name="icmp-options")
     <policy action=...>      -> rule/action (по умолчанию "accept")
     <action><drop/></action> -> rule/action
     <log prefix=.. level=..> -> rule/modifiers/modifier
@@ -75,14 +75,14 @@ def _build_rule(rule_elem: ET.Element, chain: str | None) -> RuleAST:
         if tag == "source":
             attrs = _element_attrs(elem)
             if "address" in attrs:
-                source.add(ASTNode(type=NodeType.ADDRESS, name="source-address", value=attrs["address"]))
+                source.add(ASTNode(type=NodeType.ADDRESS, name="src-address", value=attrs["address"]))
             elif "mac" in attrs:
                 source.add(ASTNode(type=NodeType.OTHER, name="mac", value=attrs["mac"]))
             continue
         if tag == "destination":
             attrs = _element_attrs(elem)
             if "address" in attrs:
-                destination.add(ASTNode(type=NodeType.ADDRESS, name="destination-address", value=attrs["address"]))
+                destination.add(ASTNode(type=NodeType.ADDRESS, name="dst-address", value=attrs["address"]))
             continue
         if tag == "service":
             name = elem.get("name")
@@ -93,7 +93,7 @@ def _build_rule(rule_elem: ET.Element, chain: str | None) -> RuleAST:
             port = elem.get("port")
             protocol = elem.get("protocol")
             if port:
-                destination.add(ASTNode(type=NodeType.PORT_RANGE, name="port", value=port))
+                destination.add(ASTNode(type=NodeType.PORT_RANGE, name="dst-port", value=port))
             if protocol:
                 match.add(ASTNode(type=NodeType.PROTOCOL, name="protocol", value=protocol))
             continue
@@ -105,7 +105,7 @@ def _build_rule(rule_elem: ET.Element, chain: str | None) -> RuleAST:
         if tag in ("icmp", "icmpv6", "icmpv6-type"):
             name = elem.get("name")
             if name:
-                match.add(ASTNode(type=NodeType.ICMP, name=tag, value=name))
+                match.add(ASTNode(type=NodeType.ICMP, name="icmp-options", value=name))
             continue
         if tag == "policy":
             action = (elem.get("action") or "accept").lower()
@@ -155,10 +155,11 @@ def _build_rule(rule_elem: ET.Element, chain: str | None) -> RuleAST:
         match.add(destination)
     if match.children:
         root.add(match)
-    if modifiers.children:
-        root.add(modifiers)
+    # канонический порядок детей rule: chain → match → action → modifiers
     if action is not None:
         root.add(ASTNode(type=NodeType.ACTION, name="action", value=action))
+    if modifiers.children:
+        root.add(modifiers)
 
     return RuleAST(dialect=DIALECT, position=0, chain=chain_value, action=action, raw="", root=root)
 
@@ -185,7 +186,7 @@ def _build_zone_rule(elem: ET.Element, chain: str | None) -> RuleAST:
     elif tag == "port":
         port, protocol = elem.get("port"), elem.get("protocol")
         if port:
-            destination.add(ASTNode(type=NodeType.PORT_RANGE, name="port", value=port))
+            destination.add(ASTNode(type=NodeType.PORT_RANGE, name="dst-port", value=port))
         if protocol:
             match.add(ASTNode(type=NodeType.PROTOCOL, name="protocol", value=protocol))
     elif tag == "protocol":
@@ -195,7 +196,7 @@ def _build_zone_rule(elem: ET.Element, chain: str | None) -> RuleAST:
     elif tag in ("icmp", "icmpv6"):
         name = elem.get("name")
         if name:
-            match.add(ASTNode(type=NodeType.ICMP, name=tag, value=name))
+            match.add(ASTNode(type=NodeType.ICMP, name="icmp-options", value=name))
     elif tag in ("masquerade", "forward-port"):
         attrs = _element_attrs(elem)
         match.add(

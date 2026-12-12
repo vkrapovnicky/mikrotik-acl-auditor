@@ -4,7 +4,6 @@
 
     rule
     ├── chain        (value="input")
-    ├── action       (value="accept")
     ├── match        — конъюнкция условий
     │   ├── protocol (value="tcp")
     │   ├── source
@@ -12,8 +11,13 @@
     │   ├── destination
     │   │   └── port-range     (value="22")
     │   └── state              (value="established,related")
+    ├── action       (value="accept")
     ├── modifiers              (modifier: log, log-prefix, ...)
     └── comment                (value="...")
+
+Дети ``rule`` — в каноническом порядке chain → match → action →
+modifiers → comment; имена узлов канонические (src-address, dst-port,
+protocol, ...) и единые для всех диалектов.
 """
 
 from __future__ import annotations
@@ -312,12 +316,12 @@ def test_iptables_policies_in_meta() -> None:
 
 def test_iptables_rule_structure() -> None:
     rule = parse_configuration(IPTABLES_SAMPLE).rules[0]
-    assert rule.chain == "INPUT"
-    # встроенные цели нормализуются к нижнему регистру
+    # встроенные цепочки и цели нормализуются к нижнему регистру (как в RouterOS)
+    assert rule.chain == "input"
     assert rule.action == "accept"
     assert rule.root.find(NodeType.SOURCE)[0].find(NodeType.ADDRESS)[0].value == "192.168.0.0/16"
     state = rule.root.find(NodeType.STATE)[0]
-    assert state.value == "ESTABLISHED,RELATED"
+    assert state.value == "established,related"
 
 
 def test_iptables_match_options_and_negation() -> None:
@@ -331,7 +335,8 @@ def test_iptables_match_options_and_negation() -> None:
     addresses = negated.root.find(NodeType.ADDRESS)
     assert addresses[0].negated is True
     assert addresses[0].value == "127.0.0.0/8"
-    limit = next(n for n in negated.root.find(NodeType.OTHER) if n.name == "--limit")
+    # имя other-узла нормализовано (без дефисов)
+    limit = next(n for n in negated.root.find(NodeType.OTHER) if n.name == "limit")
     assert limit.value == "1/min"
 
 
@@ -383,10 +388,11 @@ def test_packet_filter_state_and_negation() -> None:
         if n.name == "flags"
     )
     assert flags.value == "S/SA"
-    # from ! 10.0.0.0/8 — отрицание сохраняется флагом negated
+    # from ! 10.0.0.0/8 — отрицание сохраняется флагом negated,
+    # имя узла — каноническое (src-address)
     negated = next(
         a for a in parse_configuration(PACKET_FILTER_SAMPLE).rules[4].root.find(NodeType.ADDRESS)
-        if a.name == "from"
+        if a.name == "src-address"
     )
     assert negated.value == "10.0.0.0/8"
     assert negated.negated is True
@@ -431,4 +437,83 @@ def test_packet_filter_explicit_dialect_and_mismatch() -> None:
     mismatch = parse_configuration(IPTABLES_SAMPLE, dialect="packet-filter")
     assert mismatch.dialect == "packet-filter"
     assert mismatch.rules == []
+
+
+# --- структурная эквивалентность между диалектами ----------------------------
+
+
+def _tree_shape(node: ASTNode) -> tuple:
+    """Каноническая форма поддерева: (type, name, negated) + дети.
+
+    Значения не сравниваются — это литералы конкретного диалекта.
+    Дети сортируются по (type, name): порядок условий внутри ``match``
+    семантически неважен (конъюнкция).
+    """
+    return (
+        (node.type.value, node.name, node.negated),
+        tuple(
+            sorted(
+                (_tree_shape(child) for child in node.children),
+                key=lambda s: (s[0][0], s[0][1] or ""),
+            )
+        ),
+    )
+
+
+def test_mikrotik_iptables_identical_structure() -> None:
+    """Одно и то же логическое правило в RouterOS и iptables — одинаковые структуры."""
+    mt = parse_configuration(
+        "/ip firewall filter\n"
+        "add chain=input action=accept protocol=tcp src-address=192.168.0.0/16 "
+        "dst-port=22 connection-state=established,related\n"
+    ).rules[0]
+    ipt = parse_configuration(
+        "*filter\n"
+        "-A INPUT -s 192.168.0.0/16 -p tcp --dport 22 "
+        "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n"
+        "COMMIT\n"
+    ).rules[0]
+    assert _tree_shape(mt.root) == _tree_shape(ipt.root)
+    # state нормализован одинаково в обоих диалектах
+    assert (
+        mt.root.find(NodeType.STATE)[0].value
+        == ipt.root.find(NodeType.STATE)[0].value
+        == "established,related"
+    )
+    # встроенная цепочка iptables нормализована как в RouterOS
+    assert ipt.chain == mt.chain == "input"
+
+
+def test_cross_dialect_common_core() -> None:
+    """Одно и то же правило во всех четырёх диалектах: единый канонический стержень."""
+    texts = {
+        "mikrotik": (
+            "/ip firewall filter\n"
+            "add chain=input action=accept protocol=tcp "
+            "src-address=192.168.0.0/16 dst-port=22\n"
+        ),
+        "iptables": (
+            "*filter\n"
+            "-A INPUT -s 192.168.0.0/16 -p tcp --dport 22 -j ACCEPT\n"
+            "COMMIT\n"
+        ),
+        "packet-filter": "pass in inet proto tcp from 192.168.0.0/16 to any port 22\n",
+        "firewalld": (
+            '<rule><source address="192.168.0.0/16"/>'
+            '<port port="22" protocol="tcp"/>'
+            "<action><accept/></action></rule>"
+        ),
+    }
+    for dialect, text in texts.items():
+        rule = parse_configuration(text, dialect=dialect).rules[0]
+        assert rule.action == "accept", dialect
+        chain = rule.root.find(NodeType.CHAIN)[0]
+        assert chain.name == "chain", dialect
+        protocol = rule.root.find(NodeType.PROTOCOL)[0]
+        assert (protocol.name, protocol.value) == ("protocol", "tcp"), dialect
+        src_addr = rule.root.find(NodeType.SOURCE)[0].find(NodeType.ADDRESS)[0]
+        assert (src_addr.name, src_addr.value) == ("src-address", "192.168.0.0/16"), dialect
+        dst_port = rule.root.find(NodeType.DESTINATION)[0].find(NodeType.PORT_RANGE)[0]
+        assert (dst_port.name, dst_port.value) == ("dst-port", "22"), dialect
+        assert rule.root.find(NodeType.ACTION)[0].name == "action", dialect
 

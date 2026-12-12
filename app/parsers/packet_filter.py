@@ -22,11 +22,11 @@ OPNsense и pfSense. Это **не** часть MikroTik RouterOS: правил�
     in / out            -> rule/chain ("in" / "out" / "in,out")
     on <iface>          -> match/{source|destination}/interface
     inet / inet6        -> match/other (name="af")
-    proto <p>           -> match/protocol
-    from <addr>         -> match/source/address
-    to <addr>           -> match/destination/address
-    from ... port <p>   -> match/source/port-range
-    to ... port <p>     -> match/destination/port-range
+    proto <p>           -> match/protocol (name="protocol")
+    from <addr>         -> match/source/address (name="src-address")
+    to <addr>           -> match/destination/address (name="dst-address")
+    from ... port <p>   -> match/source/port-range (name="src-port")
+    to ... port <p>     -> match/destination/port-range (name="dst-port")
     flags / tag / ...   -> match/other (name=<ключ>, value=<значение>)
     log/quick/keep state-> rule/modifiers/modifier
     ! (отрицание)       -> negated=True на целевом узле
@@ -151,7 +151,7 @@ def _build_rule(tokens: list[str], raw: str, comment: str | None) -> RuleAST | N
             i += 1
             continue
         if low == "proto" and i + 1 < n:
-            match.add(ASTNode(type=NodeType.PROTOCOL, name="proto", value=tokens[i + 1]))
+            match.add(ASTNode(type=NodeType.PROTOCOL, name="protocol", value=tokens[i + 1]))
             i += 2
             continue
         if low == "from" and i + 1 < n:
@@ -160,7 +160,7 @@ def _build_rule(tokens: list[str], raw: str, comment: str | None) -> RuleAST | N
             if i < n and tokens[i] == "!":
                 neg = True
                 i += 1
-            source.add(ASTNode(type=NodeType.ADDRESS, name="from", value=tokens[i], negated=neg))
+            source.add(ASTNode(type=NodeType.ADDRESS, name="src-address", value=tokens[i], negated=neg))
             i += 1
             if i < n and tokens[i].lower() == "port" and i + 1 < n:
                 source.add(ASTNode(type=NodeType.PORT_RANGE, name="src-port", value=tokens[i + 1]))
@@ -172,7 +172,7 @@ def _build_rule(tokens: list[str], raw: str, comment: str | None) -> RuleAST | N
             if i < n and tokens[i] == "!":
                 neg = True
                 i += 1
-            destination.add(ASTNode(type=NodeType.ADDRESS, name="to", value=tokens[i], negated=neg))
+            destination.add(ASTNode(type=NodeType.ADDRESS, name="dst-address", value=tokens[i], negated=neg))
             i += 1
             if i < n and tokens[i].lower() == "port" and i + 1 < n:
                 destination.add(ASTNode(type=NodeType.PORT_RANGE, name="dst-port", value=tokens[i + 1]))

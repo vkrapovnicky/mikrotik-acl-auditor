@@ -10,7 +10,6 @@ iptables-save, firewalld rich-rules) разбивается парсером н�
 
     rule
     ├── chain        (name="chain", value="input")
-    ├── action       (name="action", value="accept")
     ├── match        — конъюнкция условий, сужающих матч
     │   ├── protocol (value="tcp")
     │   ├── source
@@ -20,8 +19,27 @@ iptables-save, firewalld rich-rules) разбивается парсером н�
     │   ├── destination
     │   │   └── port-range     (value="22")
     │   └── state              (value="established,related")
+    ├── action       (name="action", value="accept")
     ├── modifiers              (log, log-prefix, limit, ...)
     └── comment                (value="...")
+
+Дети ``rule`` всегда в одном каноническом порядке:
+``chain → match → action → modifiers → comment`` (отсутствующие —
+пропускаются); порядок условий внутри ``match`` семантически неважен
+(конъюнкция). Все парсеры (RouterOS, iptables, firewalld, pf) строят
+одинаковую структуру для одного и того же логического правила.
+
+Канонические имена узлов (``ASTNode.name``) — единые для всех
+диалектов: ``src-address`` (RouterOS ``src-address``, iptables ``-s``,
+pf ``from``, firewalld ``<source>``), ``dst-address`` (iptables ``-d``,
+pf ``to``, firewalld ``<destination>``), ``dst-port`` (iptables
+``--dport``, firewalld ``<port>``), ``protocol`` (pf ``proto``),
+``in-interface``/``out-interface``, ``connection-state``,
+``icmp-options``. Значения нормализуются, где разумно: iptables
+``ACCEPT`` → ``accept``, ``INPUT`` → ``input``, ``ESTABLISHED`` →
+``established``. Диалектно-специфичные параметры без единого
+эквивалента сохраняются в узлах ``other`` под нормализованным именем
+(iptables ``--limit`` → ``limit``) — без потери данных.
 
 Дерево хранится в PostgreSQL дважды:
     * целиком — JSONB-колонка ``rules.ast`` (для API и переносимости);
@@ -77,7 +95,13 @@ class ASTNode(BaseModel):
 
     type: NodeType
     name: str | None = Field(
-        default=None, description="Имя параметра в синтаксисе диалекта (src-address, dst-port, ...)"
+        default=None,
+        description=(
+            "Каноническое имя параметра — единое для всех диалектов "
+            "(src-address, dst-port, protocol, connection-state, ...); "
+            "для диалектно-специфичных параметров — нормализованное имя "
+            "(iptables --limit -> limit)"
+        ),
     )
     value: str | None = Field(default=None, description="Текстовое значение-«лист»")
     negated: bool = Field(default=False, description="Условие отрицается (``!``)")

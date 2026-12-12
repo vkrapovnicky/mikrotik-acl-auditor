@@ -90,7 +90,8 @@ def test_import_iptables(db_client) -> None:
     assert data["dialect"] == "iptables"
     assert data["rule_count"] == 3
     rule = db_client.get(f"/rules/{data['rules'][0]['id']}").json()
-    assert rule["chain"] == "INPUT"
+    # встроенные цепочки iptables нормализуются в нижний регистр
+    assert rule["chain"] == "input"
     # встроенные цели нормализуются к нижнему регистру
     assert rule["action"] == "accept"
 

@@ -251,11 +251,30 @@ rule
 `source`, `destination`, `protocol`, `address`, `address-list`,
 `port-range`, `interface`, `interface-list`, `state`, `service`,
 `icmp`, `modifiers`, `modifier`, `comment`, `other`. Отрицание (`!`)
-— флаг `negated`. Примеры отображения в онтологию: RouterOS
-`in-interface` → `interface` внутри `source`, `connection-state` →
-`state`; pf `proto tcp` и iptables `-p tcp` → `protocol`; pf
-`keep state` → `modifier keep-state`. То, что не имеет прямого
-аналога, уходит в узлы `other` и не теряется.
+— флаг `negated`.
+
+Парсеры **всех** диалектов приводят правила к одной структуре:
+дети `rule` всегда в порядке `chain → match → action → modifiers →
+comment`, а имена узлов — канонические, единые для всех диалектов:
+
+* `src-address` — RouterOS `src-address`, iptables `-s`, pf `from`,
+  firewalld `<source>`; `dst-address` — iptables `-d`, pf `to`,
+  firewalld `<destination>`;
+* `dst-port` — RouterOS `dst-port`, iptables `--dport`, firewalld
+  `<port>`; `src-port` — iptables `--sport`;
+* `protocol` — RouterOS `protocol`, iptables `-p`, pf `proto`,
+  firewalld `<protocol>`; `connection-state` — RouterOS
+  `connection-state`, iptables `--state`/`--ctstate`;
+  `icmp-options` — RouterOS `icmp-options`, iptables `--icmp-type`,
+  firewalld `<icmp|icmpv6|icmpv6-type>`;
+* значения нормализуются, где разумно: iptables `ACCEPT` → `accept`,
+  `INPUT` → `chain=input`, `ESTABLISHED` → `established`.
+
+То, что не имеет прямого аналога, уходит в узлы `other` под
+нормализованным именем (iptables `--limit` → `limit`, pf `flags`) и
+не теряется. Результат: одно и то же логическое правило в RouterOS и
+iptables (или pf/firewalld) даёт одинаковое дерево — это база для
+будущих диалектно-независимых проверок.
 
 ## Структура проекта
 

@@ -64,8 +64,6 @@ def build_rule_ast(rule: FilterRule, position: int, dialect: str = DIALECT) -> R
     """
     root = ASTNode(type=NodeType.RULE)
     root.add(ASTNode(type=NodeType.CHAIN, name="chain", value=rule.chain))
-    if rule.action is not None:
-        root.add(ASTNode(type=NodeType.ACTION, name="action", value=rule.action))
 
     match = ASTNode(type=NodeType.MATCH)
     groups: dict[str, ASTNode] = {
@@ -107,6 +105,9 @@ def build_rule_ast(rule: FilterRule, position: int, dialect: str = DIALECT) -> R
         if groups["destination"].children:
             match.add(groups["destination"])
         root.add(match)
+    # канонический порядок детей rule: chain → match → action → modifiers → comment
+    if rule.action is not None:
+        root.add(ASTNode(type=NodeType.ACTION, name="action", value=rule.action))
     if modifiers.children:
         root.add(modifiers)
     if comment is not None:

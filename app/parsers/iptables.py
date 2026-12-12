@@ -23,12 +23,18 @@ default action), ``*table`` — в ``meta['table']``.
     -d/--dport/-o        -> match/destination/{address,port-range,interface}
     -p                   -> match/protocol
     -m state --state,
-    -m conntrack --ctstate -> match/state
+    -m conntrack --ctstate -> match/state (value в нижнем регистре)
+    --icmp-type,
+    --icmpv6-type        -> match/icmp (name="icmp-options")
     -m multiport         -> match/{source,destination}/port-range (по одному на порт)
     -m comment --comment -> rule/comment
     ! (отрицание)        -> negated=True на целевом узле
     -j TARGET            -> rule/action (ACCEPT->accept, DROP->drop, REJECT->reject)
-    прочие опции         -> match/other (с ключом и значением)
+    INPUT/FORWARD/OUTPUT -> chain (нормализовано в нижний регистр)
+    прочие опции         -> match/other (нормализованное имя, без дефисов)
+
+Канонический порядок детей rule: chain → match → action → comment;
+имена узлов — канонические (см. модуль app.ast).
 """
 
 from __future__ import annotations
@@ -50,6 +56,13 @@ _TARGET_ALIASES: dict[str, str] = {
     "REJECT": "reject",
 }
 
+#: встроенные цепочки -> канонический нижний регистр (как в RouterOS)
+_BUILTIN_CHAINS: dict[str, str] = {
+    "INPUT": "input",
+    "FORWARD": "forward",
+    "OUTPUT": "output",
+}
+
 #: опции модулей, имеющие значение (остальные модули -> other)
 _KNOWN_MODULE_OPTIONS: dict[str, tuple[str, ...]] = {
     "state": ("--state",),
@@ -69,7 +82,9 @@ def _build_rule(tokens: list[str], raw: str) -> RuleAST | None:
     """Собрать RuleAST из токенов одной строки ``-A``/``-I``."""
     if len(tokens) < 2:
         return None
-    chain = tokens[1]
+    # встроенные цепочки — в канонический нижний регистр,
+    # пользовательские (DROP_LOG и т.п.) сохраняются как есть
+    chain = _BUILTIN_CHAINS.get(tokens[1], tokens[1])
     root = ASTNode(type=NodeType.RULE)
     root.add(ASTNode(type=NodeType.CHAIN, name="chain", value=chain))
     match = ASTNode(type=NodeType.MATCH)
@@ -135,12 +150,12 @@ def _build_rule(tokens: list[str], raw: str) -> RuleAST | None:
             continue
         if module is not None:
             if tok == "--state" and module == "state" and i + 1 < n:
-                match.add(ASTNode(type=NodeType.STATE, name="connection-state", value=tokens[i + 1]))
+                match.add(ASTNode(type=NodeType.STATE, name="connection-state", value=tokens[i + 1].lower()))
                 i += 2
                 module = None
                 continue
             if tok == "--ctstate" and module == "conntrack" and i + 1 < n:
-                match.add(ASTNode(type=NodeType.STATE, name="connection-state", value=tokens[i + 1]))
+                match.add(ASTNode(type=NodeType.STATE, name="connection-state", value=tokens[i + 1].lower()))
                 i += 2
                 module = None
                 continue
@@ -161,13 +176,13 @@ def _build_rule(tokens: list[str], raw: str) -> RuleAST | None:
                 continue
             if module == "addrmatch" and tok in ("--src-address", "--dst-address") and i + 1 < n:
                 group = source if tok == "--src-address" else destination
-                _add_to_group(group, ASTNode(type=NodeType.ADDRESS, name=tok, value=tokens[i + 1]))
+                _add_to_group(group, ASTNode(type=NodeType.ADDRESS, name=tok.lstrip("-"), value=tokens[i + 1]))
                 i += 2
                 module = None
                 continue
             known = _KNOWN_MODULE_OPTIONS.get(module)
             if known is not None and tok in known and i + 1 < n:
-                match.add(ASTNode(type=NodeType.OTHER, name=tok, value=tokens[i + 1]))
+                match.add(ASTNode(type=NodeType.OTHER, name=tok.lstrip("-"), value=tokens[i + 1]))
                 i += 2
                 module = None
                 continue
@@ -177,11 +192,14 @@ def _build_rule(tokens: list[str], raw: str) -> RuleAST | None:
             if i + 1 < n and not tokens[i + 1].startswith("-"):
                 value = tokens[i + 1]
                 step = 2
-            match.add(ASTNode(type=NodeType.OTHER, name=name, value=value))
+            if name in ("--icmp-type", "--icmpv6-type"):
+                match.add(ASTNode(type=NodeType.ICMP, name="icmp-options", value=value))
+            else:
+                match.add(ASTNode(type=NodeType.OTHER, name=name.lstrip("-"), value=value))
             i += step
             continue
         if tok.startswith("-"):
-            match.add(ASTNode(type=NodeType.OTHER, name=tok, value=None))
+            match.add(ASTNode(type=NodeType.OTHER, name=tok.lstrip("-"), value=None))
             i += 1
             continue
         i += 1  # голый токен без ключа — артефакт, пропускаем
